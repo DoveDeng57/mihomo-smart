@@ -50,31 +50,33 @@ type General struct {
 	SocksPreferHost bool `json:"socks-prefer-host"`
 
 	Inbound
-	Mode               T.TunnelMode            `json:"mode"`
-	UnifiedDelay       bool                    `json:"unified-delay"`
-	LogLevel           log.LogLevel            `json:"log-level"`
-	IPv6               bool                    `json:"ipv6"`
-	Interface          string                  `json:"interface-name"`
-	RoutingMark        int                     `json:"routing-mark"`
-	GeoXUrl            GeoXUrl                 `json:"geox-url"`
-	GeoAutoUpdate      bool                    `json:"geo-auto-update"`
-	GeoUpdateInterval  int                     `json:"geo-update-interval"`
-	GeodataMode        bool                    `json:"geodata-mode"`
-	GeodataLoader      string                  `json:"geodata-loader"`
-	GeositeMatcher     string                  `json:"geosite-matcher"`
-	TCPConcurrent      bool                    `json:"tcp-concurrent"`
-	FindProcessMode    process.FindProcessMode `json:"find-process-mode"`
-	Sniffing           bool                    `json:"sniffing"`
-	GlobalUA           string                  `json:"global-ua"`
-	ETagSupport        bool                    `json:"etag-support"`
-	KeepAliveIdle      int                     `json:"keep-alive-idle"`
-	KeepAliveInterval  int                     `json:"keep-alive-interval"`
-	KeepAliveCount     int                     `json:"keep-alive-count"`
-	DisableKeepAlive   bool                    `json:"disable-keep-alive"`
-	LgbmAutoUpdate     bool                    `json:"lgbm-auto-update"`
-	LgbmUpdateInterval int                     `json:"lgbm-update-interval"`
-	LgbmUrl            string                  `json:"lgbm-url"`
-	SmartCollectorSize float64                 `json:"smart-collector-size"`
+	Mode                T.TunnelMode            `json:"mode"`
+	UnifiedDelay        bool                    `json:"unified-delay"`
+	LogLevel            log.LogLevel            `json:"log-level"`
+	IPv6                bool                    `json:"ipv6"`
+	Interface           string                  `json:"interface-name"`
+	RoutingMark         int                     `json:"routing-mark"`
+	GeoXUrl             GeoXUrl                 `json:"geox-url"`
+	GeoAutoUpdate       bool                    `json:"geo-auto-update"`
+	GeoUpdateInterval   int                     `json:"geo-update-interval"`
+	GeodataMode         bool                    `json:"geodata-mode"`
+	GeodataLoader       string                  `json:"geodata-loader"`
+	GeositeMatcher      string                  `json:"geosite-matcher"`
+	TCPConcurrent       bool                    `json:"tcp-concurrent"`
+	FindProcessMode     process.FindProcessMode `json:"find-process-mode"`
+	Sniffing            bool                    `json:"sniffing"`
+	GlobalUA            string                  `json:"global-ua"`
+	ETagSupport         bool                    `json:"etag-support"`
+	KeepAliveIdle       int                     `json:"keep-alive-idle"`
+	KeepAliveInterval   int                     `json:"keep-alive-interval"`
+	KeepAliveCount      int                     `json:"keep-alive-count"`
+	DisableKeepAlive    bool                    `json:"disable-keep-alive"`
+	LgbmAutoUpdate      bool                    `json:"lgbm-auto-update"`
+	LgbmUpdateInterval  int                     `json:"lgbm-update-interval"`
+	LgbmUrl             string                  `json:"lgbm-url"`
+	SmartCollectorSize  float64                 `json:"smart-collector-size"`
+	SmartDistribution   string                  `json:"smart-distribution"`
+	SmartCandidateCount int                     `json:"smart-candidate-count"`
 }
 
 // Inbound config
@@ -470,6 +472,8 @@ type RawConfig struct {
 	LgbmAutoUpdate                bool                    `yaml:"lgbm-auto-update" json:"lgbm-auto-update"`
 	LgbmUpdateInterval            int                     `yaml:"lgbm-update-interval" json:"lgbm-update-interval"`
 	LgbmUrl                       string                  `yaml:"lgbm-url" json:"lgbm-url"`
+	SmartDistribution             string                  `yaml:"smart-distribution" json:"smart-distribution"`
+	SmartCandidateCount           int                     `yaml:"smart-candidate-count" json:"smart-candidate-count"`
 
 	ProxyProvider map[string]map[string]any `yaml:"proxy-providers" json:"proxy-providers"`
 	RuleProvider  map[string]map[string]any `yaml:"rule-providers" json:"rule-providers"`
@@ -505,30 +509,32 @@ func Parse(buf []byte) (*Config, error) {
 
 func DefaultRawConfig() *RawConfig {
 	return &RawConfig{
-		AllowLan:          false,
-		BindAddress:       "*",
-		LanAllowedIPs:     []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")},
-		IPv6:              true,
-		Mode:              T.Rule,
-		GeoAutoUpdate:     false,
-		GeoUpdateInterval: 24,
-		GeodataMode:       geodata.GeodataMode(),
-		GeodataLoader:     "memconservative",
-		LgbmAutoUpdate:    false,
-		LgbmUpdateInterval:72,
-		LgbmUrl:           lightgbm.GetModelDownloadURL(),
-		UnifiedDelay:      false,
-		Authentication:    []string{},
-		LogLevel:          log.INFO,
-		Hosts:             map[string]any{},
-		Rule:              []string{},
-		Proxy:             []map[string]any{},
-		ProxyGroup:        []map[string]any{},
-		TCPConcurrent:     false,
-		FindProcessMode:   process.FindProcessStrict,
-		GlobalUA:          "clash.meta/" + C.Version,
-		ETagSupport:       true,
-		RedirUDP:          true,
+		AllowLan:            false,
+		BindAddress:         "*",
+		LanAllowedIPs:       []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")},
+		IPv6:                true,
+		Mode:                T.Rule,
+		GeoAutoUpdate:       false,
+		GeoUpdateInterval:   24,
+		GeodataMode:         geodata.GeodataMode(),
+		GeodataLoader:       "memconservative",
+		LgbmAutoUpdate:      false,
+		LgbmUpdateInterval:  72,
+		LgbmUrl:             lightgbm.GetModelDownloadURL(),
+		SmartDistribution:   "sticky",
+		SmartCandidateCount: 3,
+		UnifiedDelay:        false,
+		Authentication:      []string{},
+		LogLevel:            log.INFO,
+		Hosts:               map[string]any{},
+		Rule:                []string{},
+		Proxy:               []map[string]any{},
+		ProxyGroup:          []map[string]any{},
+		TCPConcurrent:       false,
+		FindProcessMode:     process.FindProcessStrict,
+		GlobalUA:            "clash.meta/" + C.Version,
+		ETagSupport:         true,
+		RedirUDP:            true,
 		DNS: RawDNS{
 			Enable:         false,
 			IPv6:           false,
@@ -790,6 +796,19 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 	if cfg.GlobalClientFingerprint != "" {
 		log.Errorln("The `global-client-fingerprint` configuration is removed, please set `client-fingerprint` directly on the proxy instead")
 	}
+	mode := strings.ToLower(strings.TrimSpace(cfg.SmartDistribution))
+	if mode == "" {
+		mode = "sticky"
+	}
+	switch mode {
+	case "sticky", "weighted-random", "weighted-round-robin":
+	default:
+		return nil, fmt.Errorf("invalid smart-distribution %q, must be sticky, weighted-random or weighted-round-robin", mode)
+	}
+	candidateCount := cfg.SmartCandidateCount
+	if candidateCount < 1 {
+		candidateCount = 3
+	}
 	return &General{
 		SocksPreferHost: cfg.SocksPreferHost,
 		Inbound: Inbound{
@@ -821,23 +840,25 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 			ASN:     cfg.GeoXUrl.ASN,
 			GeoSite: cfg.GeoXUrl.GeoSite,
 		},
-		GeoAutoUpdate:      cfg.GeoAutoUpdate,
-		GeoUpdateInterval:  cfg.GeoUpdateInterval,
-		GeodataMode:        cfg.GeodataMode,
-		GeodataLoader:      cfg.GeodataLoader,
-		GeositeMatcher:     cfg.GeositeMatcher,
-		TCPConcurrent:      cfg.TCPConcurrent,
-		FindProcessMode:    cfg.FindProcessMode,
-		GlobalUA:           cfg.GlobalUA,
-		ETagSupport:        cfg.ETagSupport,
-		KeepAliveIdle:      cfg.KeepAliveIdle,
-		KeepAliveInterval:  cfg.KeepAliveInterval,
-		KeepAliveCount:     cfg.KeepAliveCount,
-		DisableKeepAlive:   cfg.DisableKeepAlive,
-		LgbmAutoUpdate:     cfg.LgbmAutoUpdate,
-		LgbmUpdateInterval: cfg.LgbmUpdateInterval,
-		LgbmUrl:            cfg.LgbmUrl,
-		SmartCollectorSize: cfg.Profile.SmartCollectorSize,
+		GeoAutoUpdate:       cfg.GeoAutoUpdate,
+		GeoUpdateInterval:   cfg.GeoUpdateInterval,
+		GeodataMode:         cfg.GeodataMode,
+		GeodataLoader:       cfg.GeodataLoader,
+		GeositeMatcher:      cfg.GeositeMatcher,
+		TCPConcurrent:       cfg.TCPConcurrent,
+		FindProcessMode:     cfg.FindProcessMode,
+		GlobalUA:            cfg.GlobalUA,
+		ETagSupport:         cfg.ETagSupport,
+		KeepAliveIdle:       cfg.KeepAliveIdle,
+		KeepAliveInterval:   cfg.KeepAliveInterval,
+		KeepAliveCount:      cfg.KeepAliveCount,
+		DisableKeepAlive:    cfg.DisableKeepAlive,
+		LgbmAutoUpdate:      cfg.LgbmAutoUpdate,
+		LgbmUpdateInterval:  cfg.LgbmUpdateInterval,
+		LgbmUrl:             cfg.LgbmUrl,
+		SmartCollectorSize:  cfg.Profile.SmartCollectorSize,
+		SmartDistribution:   mode,
+		SmartCandidateCount: candidateCount,
 	}, nil
 }
 
@@ -987,6 +1008,14 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 
 	// parse proxy group
 	for idx, mapping := range groupsConfig {
+		if typeName, _ := mapping["type"].(string); strings.EqualFold(typeName, "smart") {
+			if _, exists := mapping["distribution"]; !exists && strings.TrimSpace(cfg.SmartDistribution) != "" {
+				mapping["distribution"] = cfg.SmartDistribution
+			}
+			if _, exists := mapping["candidate-count"]; !exists && cfg.SmartCandidateCount > 0 {
+				mapping["candidate-count"] = cfg.SmartCandidateCount
+			}
+		}
 		group, err := outboundgroup.ParseProxyGroup(mapping, proxies, providersMap, AllProxies, AllProviders)
 		if err != nil {
 			return nil, nil, fmt.Errorf("proxy group[%d]: %w", idx, err)

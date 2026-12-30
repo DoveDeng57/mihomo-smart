@@ -2,6 +2,8 @@ package rules
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	C "github.com/metacubex/mihomo/constant"
 	RC "github.com/metacubex/mihomo/rules/common"
@@ -99,6 +101,32 @@ func ParseRule(tp, payload, target string, params []string, subRules map[string]
 
 	if parseErr != nil {
 		return nil, parseErr
+	}
+
+	if smartRule, ok := parsed.(C.SmartDistributionRule); ok {
+		for _, param := range params {
+			key, value, found := strings.Cut(param, "=")
+			if !found {
+				continue
+			}
+			key = strings.ToLower(strings.TrimSpace(key))
+			value = strings.ToLower(strings.TrimSpace(value))
+			switch key {
+			case "smart-distribution":
+				switch value {
+				case "sticky", "weighted-random", "weighted-round-robin":
+					smartRule.SetSmartDistribution(value)
+				default:
+					return nil, fmt.Errorf("invalid smart-distribution %q, must be sticky, weighted-random or weighted-round-robin", value)
+				}
+			case "smart-candidate-count":
+				count, err := strconv.Atoi(value)
+				if err != nil || count < 1 {
+					return nil, fmt.Errorf("invalid smart-candidate-count %q, must be a positive integer", value)
+				}
+				smartRule.SetSmartCandidateCount(count)
+			}
+		}
 	}
 
 	return

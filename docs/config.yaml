@@ -27,6 +27,11 @@ find-process-mode: strict
 
 mode: rule
 
+# Smart 连接分发全局默认。未配置时为 sticky，保持原行为。
+# 可选: sticky, weighted-random, weighted-round-robin
+smart-distribution: sticky
+smart-candidate-count: 3
+
 #自定义 geodata url
 geox-url:
   geoip: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat"
@@ -1558,6 +1563,16 @@ proxy-groups:
       - auto
     # default-selected: ss1 # 默认选择的节点（该项为空或者设置的节点名不存在时，默认选择组中第一个节点）
 
+  # smart 策略组可覆盖全局分发模式
+  - name: SmartProxy
+    type: smart
+    proxies:
+      - ss1
+      - ss2
+      - vmess1
+    # distribution: weighted-random # sticky / weighted-random / weighted-round-robin
+    # candidate-count: 3
+
   - name: UseProvider
     type: select
     filter: "HK|TW" # 正则表达式，过滤 provider1 中节点名包含 HK 或 TW
@@ -1735,6 +1750,9 @@ rule-providers:
       - 'books.itunes.apple.com'
 
 rules:
+  # 规则级覆盖：参数在 Smart 命中的代理组上生效
+  #  - DOMAIN-SUFFIX,api.example.com,SmartProxy,smart-distribution=weighted-random,smart-candidate-count=3
+  #  - DOMAIN-SUFFIX,login.example.com,SmartProxy,smart-distribution=sticky
   - RULE-SET,rule1,REJECT
   - IP-ASN,1,PROXY
   - DOMAIN-REGEX,^abc,DIRECT

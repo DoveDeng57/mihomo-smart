@@ -70,6 +70,8 @@ type SmartOption struct {
 	CollectData    bool    `group:"collectdata,omitempty"`
 	SampleRate     float64 `group:"sample-rate,omitempty"`
 	PreferASN      bool    `group:"prefer-asn,omitempty"`
+	Distribution   string  `group:"distribution,omitempty"`
+	CandidateCount int     `group:"candidate-count,omitempty"`
 }
 
 type Smart struct {
@@ -94,6 +96,10 @@ type Smart struct {
 	useLightGBM    bool
 	collectData    bool
 	preferASN      bool
+	distribution   string
+	candidateCount int
+	rrMutex        sync.Mutex
+	rrCurrent      map[string][]float64
 }
 
 type dialResult struct {
@@ -215,6 +221,21 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 		useLightGBM:    smartOption.UseLightGBM,
 		collectData:    smartOption.CollectData,
 		preferASN:      smartOption.PreferASN,
+		distribution:   "sticky",
+		candidateCount: 3,
+		rrCurrent:      make(map[string][]float64),
+	}
+
+	if mode := strings.ToLower(strings.TrimSpace(smartOption.Distribution)); mode != "" {
+		switch mode {
+		case "sticky", "weighted-random", "weighted-round-robin":
+			s.distribution = mode
+		default:
+			return nil, fmt.Errorf("invalid smart distribution %q", smartOption.Distribution)
+		}
+	}
+	if smartOption.CandidateCount > 0 {
+		s.candidateCount = smartOption.CandidateCount
 	}
 
 	if smartOption.SampleRate > 0 && smartOption.SampleRate <= 1 {
@@ -373,7 +394,10 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 				}
 				finalErr = err
 			} else {
-				s.store.StoreUnwrapResult(s.Name(), s.configName, metadata.SmartTarget, asnNumber, []C.Proxy{p})
+				mode, _ := s.effectiveDistribution(metadata)
+				if mode == "sticky" {
+					s.store.StoreUnwrapResult(s.Name(), s.configName, metadata.SmartTarget, asnNumber, []C.Proxy{p})
+				}
 				return s.WrapConnWithMetric(c, p, metadata, connectTime), nil
 			}
 		}
@@ -436,7 +460,10 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 				continue
 			}
 
-			s.store.StoreUnwrapResult(s.Name(), s.configName, metadata.SmartTarget, asnNumber, []C.Proxy{proxy})
+			mode, _ := s.effectiveDistribution(metadata)
+			if mode == "sticky" {
+				s.store.StoreUnwrapResult(s.Name(), s.configName, metadata.SmartTarget, asnNumber, []C.Proxy{proxy})
+			}
 			return s.WrapPacketConnWithMetric(pc, proxy, metadata, connectTime), nil
 		}
 
@@ -584,6 +611,8 @@ func (s *Smart) MarshalJSON() ([]byte, error) {
 		"collectData":     s.collectData,
 		"sampleRate":      s.sampleRate,
 		"preferASN":       s.preferASN,
+		"distribution":    s.distribution,
+		"candidateCount":  s.candidateCount,
 	})
 }
 
@@ -752,6 +781,110 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	return selected
 }
 
+func (s *Smart) effectiveDistribution(metadata *C.Metadata) (string, int) {
+	mode := s.distribution
+	candidateCount := s.candidateCount
+	if candidateCount < 1 {
+		candidateCount = 3
+	}
+	if metadata != nil {
+		switch strings.ToLower(strings.TrimSpace(metadata.SmartDistribution)) {
+		case "sticky", "weighted-random", "weighted-round-robin":
+			mode = strings.ToLower(strings.TrimSpace(metadata.SmartDistribution))
+		}
+		if metadata.SmartCandidateCount > 0 {
+			candidateCount = metadata.SmartCandidateCount
+		}
+	}
+	return mode, candidateCount
+}
+
+func (s *Smart) weightedRandom(result []C.Proxy, names []string, weights []float64) C.Proxy {
+	if len(result) == 0 {
+		return nil
+	}
+
+	weightByName := make(map[string]float64, len(names))
+	for i, name := range names {
+		if i < len(weights) {
+			weightByName[name] = weights[i]
+		}
+	}
+
+	total := 0.0
+	adjusted := make([]float64, len(result))
+	for i, proxy := range result {
+		w := weightByName[proxy.Name()]
+		if w < smart.AllowedWeight {
+			w = smart.AllowedWeight
+		}
+		adjusted[i] = w
+		total += w
+	}
+	if total <= 0 {
+		return result[rand.Intn(len(result))]
+	}
+
+	target := rand.Float64() * total
+	current := 0.0
+	for i, proxy := range result {
+		current += adjusted[i]
+		if target <= current {
+			return proxy
+		}
+	}
+	return result[len(result)-1]
+}
+
+func (s *Smart) weightedRoundRobin(metadata *C.Metadata, result []C.Proxy, names []string, weights []float64) C.Proxy {
+	if len(result) == 0 {
+		return nil
+	}
+	if len(result) == 1 {
+		return result[0]
+	}
+
+	weightByName := make(map[string]float64, len(names))
+	for i, name := range names {
+		if i < len(weights) {
+			weightByName[name] = weights[i]
+		}
+	}
+
+	key := s.Name()
+	if metadata != nil {
+		key += "/" + metadata.SmartTarget
+	}
+
+	s.rrMutex.Lock()
+	defer s.rrMutex.Unlock()
+
+	current, ok := s.rrCurrent[key]
+	if !ok || len(current) != len(result) {
+		current = make([]float64, len(result))
+	}
+
+	total := 0.0
+	for i, proxy := range result {
+		w := weightByName[proxy.Name()]
+		if w < smart.AllowedWeight {
+			w = smart.AllowedWeight
+		}
+		current[i] += w
+		total += w
+	}
+
+	selected := 0
+	for i := 1; i < len(result); i++ {
+		if current[i] > current[selected] {
+			selected = i
+		}
+	}
+	current[selected] -= total
+	s.rrCurrent[key] = current
+	return result[selected]
+}
+
 // 节点选择
 func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Proxy, string) {
 	// 添加ASN信息
@@ -769,10 +902,17 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 		}
 	}
 
+	mode, candidateCount := s.effectiveDistribution(metadata)
+	if candidateCount > maxSelected {
+		candidateCount = maxSelected
+	}
+
 	trySelector := func(isUDP bool) ([]string, []float64) {
 		// 检查匹配缓存
-		if proxiesName := s.store.GetUnwrapResult(s.Name(), s.configName, metadata.SmartTarget, asnNumber); len(proxiesName) > 0 {
-			return proxiesName, nil
+		if mode == "sticky" {
+			if proxiesName := s.store.GetUnwrapResult(s.Name(), s.configName, metadata.SmartTarget, asnNumber); len(proxiesName) > 0 {
+				return proxiesName, nil
+			}
 		}
 
 		// 检查预解析缓存
@@ -790,7 +930,24 @@ func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Prox
 
 	isUDP := metadata.NetWork == C.UDP
 	resultNames, resultWeights := trySelector(isUDP)
-	result := s.filterProxies(metadata, wildcardTarget, resultNames, resultWeights, proxies, maxSelected, isUDP)
+
+	minCount := maxSelected
+	if mode != "sticky" && candidateCount > 0 {
+		minCount = candidateCount
+	}
+	result := s.filterProxies(metadata, wildcardTarget, resultNames, resultWeights, proxies, minCount, isUDP)
+
+	if mode != "sticky" && len(result) > 0 {
+		var selected C.Proxy
+		if mode == "weighted-round-robin" {
+			selected = s.weightedRoundRobin(metadata, result, resultNames, resultWeights)
+		} else {
+			selected = s.weightedRandom(result, resultNames, resultWeights)
+		}
+		if selected != nil {
+			result = []C.Proxy{selected}
+		}
+	}
 
 	return result, asnNumber
 }

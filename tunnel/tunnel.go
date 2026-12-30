@@ -480,9 +480,11 @@ func handleUDPConn(packet C.PacketAdapter) {
 			logMetadata(metadata, rule, rawPc)
 
 			// recover info to dialMetadata for smart
-			dialMetadata.Host = metadata.Host 
+			dialMetadata.Host = metadata.Host
 			dialMetadata.SmartTarget = metadata.SmartTarget
 			dialMetadata.SmartBlock = metadata.SmartBlock
+			dialMetadata.SmartDistribution = metadata.SmartDistribution
+			dialMetadata.SmartCandidateCount = metadata.SmartCandidateCount
 
 			var pc C.PacketConn
 			if proxy.Type() != C.Dns {
@@ -682,6 +684,11 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 					continue
 				}
 
+				if smartRule, ok := rule.(C.SmartDistributionRule); ok {
+					metadata.SmartDistribution = smartRule.GetSmartDistribution()
+					metadata.SmartCandidateCount = smartRule.GetSmartCandidateCount()
+				}
+
 				// set target for Smart gorup nodes selected
 				if smartRuleType(rule.RuleType()) {
 					if rule.RuleType().String() != "GEOIP" || !countryCodeRegex.MatchString(rule.Payload()) {
@@ -708,7 +715,7 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 					}
 				}
 
-				if ! smart {
+				if !smart {
 					metadata.SmartTarget = ""
 				} else {
 					metadata.SmartBlock = "normal"

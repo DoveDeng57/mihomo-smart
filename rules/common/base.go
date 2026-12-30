@@ -20,9 +20,16 @@ var (
 )
 
 type Base struct {
+	smartDistribution   string
+	smartCandidateCount int
 }
 
 func (b *Base) ProviderNames() []string { return nil }
+
+func (b *Base) GetSmartDistribution() string             { return b.smartDistribution }
+func (b *Base) GetSmartCandidateCount() int              { return b.smartCandidateCount }
+func (b *Base) SetSmartDistribution(distribution string) { b.smartDistribution = distribution }
+func (b *Base) SetSmartCandidateCount(count int)         { b.smartCandidateCount = count }
 
 func ParseParams(params []string) (isSrc bool, noResolve bool) {
 	isSrc = slices.Contains(params, Src)
