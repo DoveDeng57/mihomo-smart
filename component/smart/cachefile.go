@@ -108,10 +108,6 @@ func mergeIntoByPrefix(from, into map[string][]byte, queryPrefix string, strict 
 func (s *Store) GetSubBytesByPath(prefix string) (map[string][]byte, error) {
 	result := make(map[string][]byte)
 
-	globalCacheParams.mutex.RLock()
-	configMaxTargets := globalCacheParams.MaxTargets / 2
-	globalCacheParams.mutex.RUnlock()
-
 	depth := strings.Count(prefix, "/") + 1
 	if depth < 3 || !strings.HasPrefix(prefix, "smart/") {
 		return result, nil
@@ -199,10 +195,10 @@ func (s *Store) GetSubBytesByPath(prefix string) (map[string][]byte, error) {
 		return result, nil
 	}
 
+	// Smart statistics, rankings and prefetch data are used for selection decisions.
+	// Do not use reservoir sampling here: a random subset can change node/target
+	// weights and make selection results unstable.
 	maxResults := -1
-	if configMaxTargets > 1 {
-		maxResults = configMaxTargets
-	}
 
 	hasGroupLevel := false
 	var groupPrefix string
@@ -215,9 +211,13 @@ func (s *Store) GetSubBytesByPath(prefix string) (map[string][]byte, error) {
 		}
 	}
 
-	if hasGroupLevel && maxResults > 0 {
+	if hasGroupLevel && maxResults != 0 {
 		if cachedGroup, ok := dbResultCache.Get(groupPrefix); ok {
 			merged := mergeIntoByPrefix(cachedGroup, result, prefix, strict)
+			if merged > 0 {
+				mergeIntoByPrefix(result, cachedGroup, prefix, strict)
+				dbResultCache.Set(groupPrefix, cachedGroup)
+			}
 			if depth == 4 || merged > 0 {
 				return result, nil
 			}
