@@ -1,21 +1,15 @@
 package lightgbm
 
 import (
-	"context"
 	"fmt"
-	"io"
 	"math"
-	"net/http"
 	"net/netip"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/metacubex/mihomo/common/singleflight"
-	mihomoHttp "github.com/metacubex/mihomo/component/http"
 	"github.com/metacubex/mihomo/component/smart"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
@@ -27,10 +21,7 @@ const (
 )
 
 var (
-	smartModel  *WeightModel
-	reloadModel = singleflight.Group[bool]{StoreResult: false}
-	modelOnce   sync.Once
-	lgbmUrl     string
+	lgbmUrl string
 
 	domainRegex = regexp.MustCompile(`([a-zA-Z0-9-]+)(\.[a-zA-Z0-9-]+)+$`)
 
@@ -429,54 +420,6 @@ type WeightModel struct {
 	mutex      sync.RWMutex
 }
 
-func GetModel() *WeightModel {
-	modelOnce.Do(func() {
-		m := &WeightModel{}
-		modelPath := C.Path.SmartModel()
-
-		if _, err := os.Stat(modelPath); err == nil {
-			if err := m.loadModel(modelPath); err != nil {
-				log.Warnln("[Smart] Model.bin invalid, remove and download: %v", err)
-				if rmErr := os.Remove(modelPath); rmErr != nil {
-					log.Errorln("[Smart] Failed to remove invalid Model.bin: %v", rmErr)
-					return
-				}
-
-				if downloadErr := downloadModel(modelPath); downloadErr != nil {
-					log.Errorln("[Smart] Failed to download Model.bin: %v", downloadErr)
-					return
-				}
-
-				if reloadErr := m.loadModel(modelPath); reloadErr != nil {
-					log.Errorln("[Smart] Failed to load downloaded Model.bin: %v", reloadErr)
-					return
-				}
-
-				log.Infoln("[Smart] Model.bin downloaded and loaded successfully")
-			} else {
-				log.Infoln("[Smart] Model file loaded successfully")
-			}
-		} else {
-			log.Infoln("[Smart] Can't find Model.bin, start download")
-			if downloadErr := downloadModel(modelPath); downloadErr != nil {
-				log.Errorln("[Smart] Can't download Model.bin: %v", downloadErr)
-				return
-			}
-
-			if loadErr := m.loadModel(modelPath); loadErr != nil {
-				log.Errorln("[Smart] Failed to load downloaded Model.bin: %v", loadErr)
-				return
-			}
-
-			log.Infoln("[Smart] Download Model.bin finish")
-		}
-
-		smartModel = m
-	})
-
-	return smartModel
-}
-
 func (m *WeightModel) loadModel(path string) error {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
@@ -510,61 +453,6 @@ func (m *WeightModel) loadModel(path string) error {
 	m.model = model
 	m.lastUpdate = time.Now()
 	return nil
-}
-
-func ReloadModel() {
-	if smartModel != nil {
-		success, err, _ := reloadModel.Do("reload", func() (bool, error) {
-			modelPath := C.Path.SmartModel()
-			if _, err := os.Stat(modelPath); err == nil {
-				if err := smartModel.loadModel(modelPath); err != nil {
-					return false, err
-				} else {
-					return true, nil
-				}
-			}
-			return false, nil
-		})
-
-		if err != nil {
-			log.Errorln("[Smart] Model reload failed: %v", err)
-		} else if success {
-			log.Debugln("[Smart] Model reload completed successfully")
-		}
-	}
-}
-
-func SetLgbmUrl(newUrl string) {
-	lgbmUrl = newUrl
-}
-
-func LgbmUrl() string {
-	return lgbmUrl
-}
-
-func downloadModel(path string) (err error) {
-	modelUrl := LgbmUrl()
-	if modelUrl == "" {
-		modelUrl = GetModelDownloadURL()
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*90)
-	defer cancel()
-
-	resp, err := mihomoHttp.HttpRequest(ctx, modelUrl, http.MethodGet, nil, nil)
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, err = io.Copy(f, resp.Body)
-
-	return err
 }
 
 func GetModelDownloadURL() string {
@@ -1042,10 +930,10 @@ func CreateModelInputFromStatsRecord(atomicRecord *smart.AtomicStatsRecord, meta
 		CumulLossRate:             cumulLossRate,
 	}
 
-	if metadata.DstIPASN == "unknown" {
+	if asn := metadata.GetDstIPASN(); asn == "unknown" {
 		input.DestIPASN = ""
 	} else {
-		input.DestIPASN = metadata.DstIPASN
+		input.DestIPASN = asn
 	}
 
 	input.Host = wildcardTarget

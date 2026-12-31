@@ -44,6 +44,32 @@ func (r *RuleWrapper) Unwrap() C.Rule {
 	return r.Rule
 }
 
+func (r *RuleWrapper) GetSmartDistribution() string {
+	if smartRule, ok := r.Rule.(C.SmartDistributionRule); ok {
+		return smartRule.GetSmartDistribution()
+	}
+	return ""
+}
+
+func (r *RuleWrapper) GetSmartCandidateCount() int {
+	if smartRule, ok := r.Rule.(C.SmartDistributionRule); ok {
+		return smartRule.GetSmartCandidateCount()
+	}
+	return 0
+}
+
+func (r *RuleWrapper) SetSmartDistribution(distribution string) {
+	if smartRule, ok := r.Rule.(C.SmartDistributionRule); ok {
+		smartRule.SetSmartDistribution(distribution)
+	}
+}
+
+func (r *RuleWrapper) SetSmartCandidateCount(count int) {
+	if smartRule, ok := r.Rule.(C.SmartDistributionRule); ok {
+		smartRule.SetSmartCandidateCount(count)
+	}
+}
+
 func (r *RuleWrapper) Hit() {
 	r.hitCount.Add(1)
 	r.hitAt.Store(time.Now())

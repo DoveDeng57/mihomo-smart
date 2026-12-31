@@ -8,6 +8,7 @@ import (
 	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/component/process"
 	"github.com/metacubex/mihomo/component/resolver"
+	SM "github.com/metacubex/mihomo/component/smart"
 	"github.com/metacubex/mihomo/component/updater"
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
@@ -34,30 +35,32 @@ func configRouter() http.Handler {
 }
 
 type configSchema struct {
-	Port              *int                     `json:"port"`
-	SocksPort         *int                     `json:"socks-port"`
-	RedirPort         *int                     `json:"redir-port"`
-	RedirUDP          *bool                    `json:"redir-udp"`
-	TProxyPort        *int                     `json:"tproxy-port"`
-	MixedPort         *int                     `json:"mixed-port"`
-	Tun               *tunSchema               `json:"tun"`
-	TuicServer        *tuicServerSchema        `json:"tuic-server"`
-	ShadowSocksConfig *string                  `json:"ss-config"`
-	VmessConfig       *string                  `json:"vmess-config"`
-	TcptunConfig      *string                  `json:"tcptun-config"`
-	UdptunConfig      *string                  `json:"udptun-config"`
-	AllowLan          *bool                    `json:"allow-lan"`
-	SkipAuthPrefixes  *[]netip.Prefix          `json:"skip-auth-prefixes"`
-	LanAllowedIPs     *[]netip.Prefix          `json:"lan-allowed-ips"`
-	LanDisAllowedIPs  *[]netip.Prefix          `json:"lan-disallowed-ips"`
-	BindAddress       *string                  `json:"bind-address"`
-	Mode              *tunnel.TunnelMode       `json:"mode"`
-	LogLevel          *log.LogLevel            `json:"log-level"`
-	IPv6              *bool                    `json:"ipv6"`
-	Sniffing          *bool                    `json:"sniffing"`
-	TcpConcurrent     *bool                    `json:"tcp-concurrent"`
-	FindProcessMode   *process.FindProcessMode `json:"find-process-mode"`
-	InterfaceName     *string                  `json:"interface-name"`
+	Port                *int                     `json:"port"`
+	SocksPort           *int                     `json:"socks-port"`
+	RedirPort           *int                     `json:"redir-port"`
+	RedirUDP            *bool                    `json:"redir-udp"`
+	TProxyPort          *int                     `json:"tproxy-port"`
+	MixedPort           *int                     `json:"mixed-port"`
+	Tun                 *tunSchema               `json:"tun"`
+	TuicServer          *tuicServerSchema        `json:"tuic-server"`
+	ShadowSocksConfig   *string                  `json:"ss-config"`
+	VmessConfig         *string                  `json:"vmess-config"`
+	TcptunConfig        *string                  `json:"tcptun-config"`
+	UdptunConfig        *string                  `json:"udptun-config"`
+	AllowLan            *bool                    `json:"allow-lan"`
+	SkipAuthPrefixes    *[]netip.Prefix          `json:"skip-auth-prefixes"`
+	LanAllowedIPs       *[]netip.Prefix          `json:"lan-allowed-ips"`
+	LanDisAllowedIPs    *[]netip.Prefix          `json:"lan-disallowed-ips"`
+	BindAddress         *string                  `json:"bind-address"`
+	Mode                *tunnel.TunnelMode       `json:"mode"`
+	LogLevel            *log.LogLevel            `json:"log-level"`
+	IPv6                *bool                    `json:"ipv6"`
+	Sniffing            *bool                    `json:"sniffing"`
+	TcpConcurrent       *bool                    `json:"tcp-concurrent"`
+	FindProcessMode     *process.FindProcessMode `json:"find-process-mode"`
+	InterfaceName       *string                  `json:"interface-name"`
+	SmartDistribution   *string                  `json:"smart-distribution"`
+	SmartCandidateCount *int                     `json:"smart-candidate-count"`
 }
 
 type tunSchema struct {
@@ -324,6 +327,39 @@ func patchConfigs(w http.ResponseWriter, r *http.Request) {
 		render.Status(r, http.StatusBadRequest)
 		render.JSON(w, r, ErrBadRequest)
 		return
+	}
+
+	// Validate Smart global fields before applying any other change so an
+	// invalid request leaves the configuration untouched.
+	var smartDist *string
+	var smartCount *int
+	if general.SmartDistribution != nil {
+		normalized, err := SM.NormalizeSmartDistribution(*general.SmartDistribution)
+		if err != nil {
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, ErrBadRequest)
+			return
+		}
+		smartDist = &normalized
+	}
+	if general.SmartCandidateCount != nil {
+		validated, err := SM.ValidateSmartCandidateCount(*general.SmartCandidateCount)
+		if err != nil {
+			render.Status(r, http.StatusBadRequest)
+			render.JSON(w, r, ErrBadRequest)
+			return
+		}
+		smartCount = &validated
+	}
+	if smartDist != nil || smartCount != nil {
+		dist, count := executor.GetSmartDistributionDefaults()
+		if smartDist != nil {
+			dist = *smartDist
+		}
+		if smartCount != nil {
+			count = *smartCount
+		}
+		executor.SetSmartDistributionDefaults(dist, count)
 	}
 
 	if general.AllowLan != nil {

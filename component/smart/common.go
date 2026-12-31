@@ -3,15 +3,11 @@ package smart
 import (
 	"errors"
 	"math"
-	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/metacubex/bbolt"
-	"github.com/metacubex/mihomo/common/atomic"
-	"github.com/metacubex/mihomo/common/cmd"
 	"github.com/metacubex/mihomo/log"
 
 	"golang.org/x/net/publicsuffix"
@@ -60,8 +56,6 @@ const (
 var (
 	db               *bbolt.DB
 	bucketSmartStats = []byte("smart_stats")
-
-	globalOperationQueue atomic.TypedValue[[]StoreOperation]
 
 	globalCacheParams struct {
 		BatchSaveThreshold int
@@ -124,6 +118,7 @@ func NewStore(newdb *bbolt.DB) *Store {
 	db = newdb
 	InitCache()
 	InitQueue()
+	groupIndex.clear()
 	return &Store{}
 }
 
@@ -348,80 +343,64 @@ func GetBatchSaveThreshold() int {
 	return globalCacheParams.BatchSaveThreshold
 }
 
-// 获取系统内存使用情况
+const fallbackMemoryUsage = 0.5
+
+var (
+	memoryWarnMu   sync.Mutex
+	memoryWarnLast time.Time
+
+	// readSystemMemoryUsage is injectable for tests.
+	readSystemMemoryUsage = getSystemMemoryUsage
+)
+
+func memoryFallbackWarn() {
+	now := time.Now()
+	memoryWarnMu.Lock()
+	if memoryWarnLast.IsZero() || now.Sub(memoryWarnLast) >= 20*time.Minute {
+		memoryWarnLast = now
+		memoryWarnMu.Unlock()
+		log.Warnln("[SmartStore] System memory usage unavailable on this platform, using fallback %.2f", fallbackMemoryUsage)
+		return
+	}
+	memoryWarnMu.Unlock()
+}
+
+// GetSystemMemoryUsage returns the system memory usage ratio in [0,1]. It uses
+// platform APIs/file reads without spawning external processes. If the platform
+// does not provide a reliable value it returns the documented safe fallback
+// 0.5 and logs a rate-limited warning.
 func GetSystemMemoryUsage() float64 {
-	var total float64 = 0.0
-	var available float64 = 0.0
-	var output string
-	var err error
-
-	// 获取总内存
-	if runtime.GOOS == "windows" {
-		output, err = cmd.ExecCmd("wmic OS get TotalVisibleMemorySize")
-		if err == nil {
-			lines := strings.Split(output, "\n")
-			if len(lines) >= 2 {
-				memStr := strings.TrimSpace(lines[1])
-				memKB, parseErr := strconv.ParseFloat(memStr, 64)
-				if parseErr == nil {
-					total = memKB / 1024.0
-				}
-			}
-		}
-	} else if runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin" || runtime.GOOS == "freebsd" {
-		output, err = cmd.ExecCmd("grep MemTotal /proc/meminfo")
-		if err == nil {
-			parts := strings.Fields(output)
-			if len(parts) >= 2 {
-				memStr := strings.TrimSuffix(parts[1], "kB")
-				memStr = strings.TrimSpace(memStr)
-				memKB, parseErr := strconv.ParseFloat(memStr, 64)
-				if parseErr == nil {
-					total = memKB / 1024.0
-				}
-			}
-		}
+	usage, ok := readSystemMemoryUsage()
+	if ok && usage >= 0 && usage <= 1 && !math.IsNaN(usage) {
+		return usage
 	}
+	memoryFallbackWarn()
+	return fallbackMemoryUsage
+}
 
-	// 获取可用内存
-	if runtime.GOOS == "windows" {
-		output, err = cmd.ExecCmd("wmic OS get FreePhysicalMemory")
-		if err == nil {
-			lines := strings.Split(output, "\n")
-			if len(lines) >= 2 {
-				memStr := strings.TrimSpace(lines[1])
-				memKB, parseErr := strconv.ParseFloat(memStr, 64)
-				if parseErr == nil {
-					available = memKB / 1024.0
-				}
-			}
-		}
-	} else if runtime.GOOS == "linux" || runtime.GOOS == "android" || runtime.GOOS == "darwin" || runtime.GOOS == "freebsd" {
-		output, err = cmd.ExecCmd("grep MemAvailable /proc/meminfo")
-		if err == nil {
-			parts := strings.Fields(output)
-			if len(parts) >= 2 {
-				memStr := strings.TrimSuffix(parts[1], "kB")
-				memStr = strings.TrimSpace(memStr)
-				memKB, parseErr := strconv.ParseFloat(memStr, 64)
-				if parseErr == nil {
-					available = memKB / 1024.0
-				}
-			}
-		}
+func memoryUsageForAdjust() (float64, bool) {
+	usage, ok := readSystemMemoryUsage()
+	if ok && usage >= 0 && usage <= 1 && !math.IsNaN(usage) {
+		return usage, true
 	}
+	return fallbackMemoryUsage, false
+}
 
-	if total > 0 {
-		used := total - available
-		return math.Min(used/total, 1.0)
+func normalizeMemoryUsage(usage float64) float64 {
+	if usage < 0 {
+		return 0
 	}
-	return 0.5
+	if usage > 1 {
+		return 1
+	}
+	if math.IsNaN(usage) {
+		return fallbackMemoryUsage
+	}
+	return usage
 }
 
 func InitQueue() {
-	threshold := GetBatchSaveThreshold()
-	emptyQueue := make([]StoreOperation, 0, threshold)
-	replaceGlobalQueue(emptyQueue)
+	globalQueue.reset()
 }
 
 func (s *Store) AppendToGlobalQueue(operations ...StoreOperation) {
@@ -429,45 +408,17 @@ func (s *Store) AppendToGlobalQueue(operations ...StoreOperation) {
 		return
 	}
 
-	shouldFlush := false
-	var snapshot []StoreOperation
+	applyOperationsToIndex(operations)
 
-	globalOperationQueue.Update(func(old []StoreOperation) []StoreOperation {
-		opMap := make(map[string]StoreOperation, len(old)+len(operations))
-
-		for i := range old {
-			key := formatOperationKey(&old[i])
-			if key != "" {
-				opMap[key] = old[i]
-			}
-		}
-
-		for i := range operations {
-			key := formatOperationKey(&operations[i])
-			if key != "" {
-				opMap[key] = operations[i]
-			}
-		}
-
-		newQueue := make([]StoreOperation, 0, len(opMap))
-		for _, op := range opMap {
-			newQueue = append(newQueue, op)
-		}
-
-		threshold := GetBatchSaveThreshold()
-		if len(newQueue) >= threshold {
-			shouldFlush = true
-			snapshot = make([]StoreOperation, len(newQueue))
-			copy(snapshot, newQueue)
-			return make([]StoreOperation, 0, threshold)
-		}
-
-		return newQueue
-	})
-
-	if shouldFlush && len(snapshot) > 0 {
+	snapshot := globalQueue.append(operations, GetBatchSaveThreshold())
+	if len(snapshot) > 0 {
 		go func() {
-			if err := s.BatchSave(snapshot); err == nil {
+			if err := s.BatchSave(snapshot); err != nil {
+				globalQueue.requeue(snapshot)
+				log.Warnln("[SmartStore] Batch save failed, %d operations requeued: %v", len(snapshot), err)
+				return
+			}
+			if log.Level() <= log.DEBUG {
 				log.Debugln("[SmartStore] Queue datas saved, operations: [%d]", len(snapshot))
 			}
 		}()
@@ -475,74 +426,28 @@ func (s *Store) AppendToGlobalQueue(operations ...StoreOperation) {
 }
 
 func replaceGlobalQueue(newQueue []StoreOperation) {
-	globalOperationQueue.Store(newQueue)
+	globalQueue.reset()
+	_ = newQueue
 }
 
 func getGlobalQueueSnapshot() []StoreOperation {
-	current := globalOperationQueue.Load()
-	snapshot := make([]StoreOperation, len(current))
-	copy(snapshot, current)
-	return snapshot
-}
-
-func updateGlobalQueue(updateFunc func([]StoreOperation) []StoreOperation) {
-	globalOperationQueue.Update(updateFunc)
+	return globalQueue.snapshot()
 }
 
 func drainGlobalQueue(force bool) []StoreOperation {
-	threshold := GetBatchSaveThreshold()
-	var snapshot []StoreOperation
-
-	globalOperationQueue.Update(func(current []StoreOperation) []StoreOperation {
-		if len(current) == 0 {
-			return current
-		}
-		if !force && len(current) < threshold {
-			return current
-		}
-
-		snapshot = make([]StoreOperation, len(current))
-		copy(snapshot, current)
-		return make([]StoreOperation, 0, threshold)
-	})
-
-	return snapshot
+	return globalQueue.drain(force, GetBatchSaveThreshold())
 }
 
 func removeFromGlobalQueue(shouldRemove func(StoreOperation) bool) {
-	updateGlobalQueue(func(currentQueue []StoreOperation) []StoreOperation {
-		newQueue := make([]StoreOperation, 0, len(currentQueue))
-		for _, op := range currentQueue {
-			if !shouldRemove(op) {
-				newQueue = append(newQueue, op)
-			}
-		}
-		return newQueue
-	})
+	globalQueue.remove(shouldRemove)
 }
 
 func filterQueueByConfig(config string) {
-	updateGlobalQueue(func(currentQueue []StoreOperation) []StoreOperation {
-		newQueue := make([]StoreOperation, 0, len(currentQueue))
-		for _, op := range currentQueue {
-			if op.Config != config {
-				newQueue = append(newQueue, op)
-			}
-		}
-		return newQueue
-	})
+	globalQueue.filterConfig(config)
 }
 
 func filterQueueByGroup(group, config string) {
-	updateGlobalQueue(func(currentQueue []StoreOperation) []StoreOperation {
-		newQueue := make([]StoreOperation, 0, len(currentQueue))
-		for _, op := range currentQueue {
-			if !(op.Group == group && op.Config == config) {
-				newQueue = append(newQueue, op)
-			}
-		}
-		return newQueue
-	})
+	globalQueue.filterGroup(group, config)
 }
 
 func removeNodesFromQueue(group, config string, nodes []string) {
@@ -550,19 +455,15 @@ func removeNodesFromQueue(group, config string, nodes []string) {
 	for _, n := range nodes {
 		nodeSet[n] = struct{}{}
 	}
-	removeFromGlobalQueue(func(op StoreOperation) bool {
-		if op.Group == group && op.Config == config {
-			_, found := nodeSet[op.Node]
-			return found
-		}
-		return false
-	})
+	globalQueue.removeNodes(group, config, nodeSet)
 }
 
-// 按级别刷新缓存
 func (s *Store) FlushByLevel(level string, config string, group string) error {
 	if level == "" {
 		return errors.New("flush level cannot be empty")
+	}
+	if level != "all" && level != "config" && level != "group" {
+		return errors.New("invalid flush level: " + level)
 	}
 
 	if level == "all" {
@@ -573,12 +474,13 @@ func (s *Store) FlushByLevel(level string, config string, group string) error {
 		filterQueueByGroup(group, config)
 	}
 
-	s.clearCache(level, config, group)
+	// Persist any remaining pending operations of other levels before wiping.
+	s.FlushQueue(true)
 
 	if level == "all" {
-		s.DBBatchDeletePrefix([]string{"smart"}, true)
+		_ = s.DBBatchDeletePrefix([]string{"smart"}, true)
 	} else if level == "config" {
-		s.DBBatchDeletePrefix([]string{
+		_ = s.DBBatchDeletePrefix([]string{
 			FormatDBKey(KeyTypeStats, config),
 			FormatDBKey(KeyTypeNode, config),
 			FormatDBKey(KeyTypeRanking, config),
@@ -586,7 +488,7 @@ func (s *Store) FlushByLevel(level string, config string, group string) error {
 			FormatDBKey(KeyTypeHostFailures, config),
 		}, true)
 	} else if level == "group" {
-		s.DBBatchDeletePrefix([]string{
+		_ = s.DBBatchDeletePrefix([]string{
 			FormatDBKey(KeyTypeStats, config, group),
 			FormatDBKey(KeyTypeNode, config, group),
 			FormatDBKey(KeyTypeRanking, config, group),
@@ -595,12 +497,13 @@ func (s *Store) FlushByLevel(level string, config string, group string) error {
 		}, true)
 	}
 
+	s.clearCache(level, config, group)
+
 	return nil
 }
 
-// 清空所有缓存
 func (s *Store) FlushAll() error {
-	log.Debugln("[SmartStore] Starting FlushAll, current queue length: %d", len(globalOperationQueue.Load()))
+	log.Debugln("[SmartStore] Starting FlushAll")
 	err := s.FlushByLevel("all", "", "")
 	if err == nil {
 		log.Debugln("[SmartStore] All Smart data cleared")
@@ -608,7 +511,6 @@ func (s *Store) FlushAll() error {
 	return err
 }
 
-// 按配置清空缓存
 func (s *Store) FlushByConfig(config string) error {
 	err := s.FlushByLevel("config", config, "")
 	if err == nil {

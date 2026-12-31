@@ -40,7 +40,7 @@ func (a *ASN) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (bool, strin
 	if a.isSourceIP {
 		metadata.SrcIPASN = asnInfo
 	} else {
-		metadata.DstIPASN = asnInfo
+		metadata.SetDstIPASN(asnInfo)
 	}
 
 	return a.asn == asn, a.adapter

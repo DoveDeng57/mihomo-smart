@@ -26,6 +26,8 @@ func setupTestStore(t *testing.T) (*Store, func()) {
 	dbResultCache.Clear()
 	blockedNodesCache.Clear()
 	hostStatusCache.Clear()
+	groupIndex.clear()
+	globalQueue.reset()
 
 	return &Store{}, func() {
 		_ = d.Close()

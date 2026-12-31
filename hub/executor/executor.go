@@ -25,6 +25,7 @@ import (
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 	"github.com/metacubex/mihomo/component/resolver"
 	"github.com/metacubex/mihomo/component/resource"
+	"github.com/metacubex/mihomo/component/smart"
 	"github.com/metacubex/mihomo/component/smart/lightgbm"
 	"github.com/metacubex/mihomo/component/sniffer"
 	"github.com/metacubex/mihomo/component/trie"
@@ -44,6 +45,14 @@ import (
 )
 
 var mux sync.Mutex
+
+func GetSmartDistributionDefaults() (string, int) {
+	return smart.GetGlobalDefaults()
+}
+
+func SetSmartDistributionDefaults(distribution string, candidateCount int) {
+	smart.SetGlobalDefaults(distribution, candidateCount)
+}
 
 func readConfig(path string) ([]byte, error) {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
@@ -187,6 +196,7 @@ func GetGeneral() *config.General {
 		LgbmUpdateInterval: updater.LgbmUpdateInterval(),
 		LgbmUrl:            lightgbm.LgbmUrl(),
 	}
+	general.SmartDistribution, general.SmartCandidateCount = GetSmartDistributionDefaults()
 
 	return general
 }
@@ -323,6 +333,13 @@ func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
 
 func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
 	tunnel.UpdateProxies(proxies, providers)
+	for _, proxy := range proxies {
+		if proxy.Type() == C.Smart {
+			if s, ok := proxy.Adapter().(*outboundgroup.Smart); ok {
+				s.Start()
+			}
+		}
+	}
 }
 
 func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {
@@ -446,6 +463,16 @@ func updateGeneral(general *config.General, logging bool) {
 	geodata.SetASNUrl(general.GeoXUrl.ASN)
 	lightgbm.SetLgbmUrl(general.LgbmUrl)
 	lightgbm.InitCollector(general.SmartCollectorSize)
+	if general.SmartDistribution != "" || general.SmartCandidateCount > 0 {
+		dist, count := GetSmartDistributionDefaults()
+		if general.SmartDistribution != "" {
+			dist = general.SmartDistribution
+		}
+		if general.SmartCandidateCount > 0 {
+			count = general.SmartCandidateCount
+		}
+		SetSmartDistributionDefaults(dist, count)
+	}
 	mihomoHttp.SetUA(general.GlobalUA)
 	resource.SetETag(general.ETagSupport)
 }

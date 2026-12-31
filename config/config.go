@@ -25,6 +25,7 @@ import (
 	"github.com/metacubex/mihomo/component/geodata"
 	"github.com/metacubex/mihomo/component/process"
 	"github.com/metacubex/mihomo/component/resolver"
+	"github.com/metacubex/mihomo/component/smart"
 	"github.com/metacubex/mihomo/component/smart/lightgbm"
 	"github.com/metacubex/mihomo/component/sniffer"
 	"github.com/metacubex/mihomo/component/trie"
@@ -473,7 +474,10 @@ type RawConfig struct {
 	LgbmUpdateInterval            int                     `yaml:"lgbm-update-interval" json:"lgbm-update-interval"`
 	LgbmUrl                       string                  `yaml:"lgbm-url" json:"lgbm-url"`
 	SmartDistribution             string                  `yaml:"smart-distribution" json:"smart-distribution"`
-	SmartCandidateCount           int                     `yaml:"smart-candidate-count" json:"smart-candidate-count"`
+	SmartCandidateCount           *int                    `yaml:"smart-candidate-count" json:"smart-candidate-count"`
+
+	smartDistributionExplicit   bool
+	smartCandidateCountExplicit bool
 
 	ProxyProvider map[string]map[string]any `yaml:"proxy-providers" json:"proxy-providers"`
 	RuleProvider  map[string]map[string]any `yaml:"rule-providers" json:"rule-providers"`
@@ -507,6 +511,10 @@ func Parse(buf []byte) (*Config, error) {
 	return ParseRawConfig(rawCfg)
 }
 
+func intPtr(v int) *int {
+	return &v
+}
+
 func DefaultRawConfig() *RawConfig {
 	return &RawConfig{
 		AllowLan:            false,
@@ -522,7 +530,7 @@ func DefaultRawConfig() *RawConfig {
 		LgbmUpdateInterval:  72,
 		LgbmUrl:             lightgbm.GetModelDownloadURL(),
 		SmartDistribution:   "sticky",
-		SmartCandidateCount: 3,
+		SmartCandidateCount: intPtr(3),
 		UnifiedDelay:        false,
 		Authentication:      []string{},
 		LogLevel:            log.INFO,
@@ -653,7 +661,36 @@ func UnmarshalRawConfig(buf []byte) (*RawConfig, error) {
 		return nil, err
 	}
 
+	var rawMap map[string]any
+	if err := yaml.Unmarshal(buf, &rawMap); err == nil {
+		if v, ok := rawMap["smart-candidate-count"]; ok {
+			rawCfg.smartCandidateCountExplicit = true
+			if !isYAMLInteger(v) {
+				return nil, fmt.Errorf("invalid smart-candidate-count %v, must be an integer between 1 and 10", v)
+			}
+		} else {
+			rawCfg.SmartCandidateCount = nil
+		}
+		if v, ok := rawMap["smart-distribution"]; ok {
+			rawCfg.smartDistributionExplicit = true
+			if _, ok := v.(string); !ok {
+				return nil, fmt.Errorf("invalid smart-distribution %v, must be sticky, weighted-random or weighted-round-robin", v)
+			}
+		} else {
+			rawCfg.SmartDistribution = ""
+		}
+	}
+
 	return rawCfg, nil
+}
+
+func isYAMLInteger(v any) bool {
+	switch v.(type) {
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return true
+	default:
+		return false
+	}
 }
 
 func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
@@ -666,6 +703,10 @@ func ParseRawConfig(rawCfg *RawConfig) (*Config, error) {
 		return nil, err
 	}
 	config.General = general
+	// Freeze the effective global Smart values so group inheritance during
+	// parseProxies uses the same values as General.
+	rawCfg.SmartDistribution = general.SmartDistribution
+	rawCfg.SmartCandidateCount = intPtr(general.SmartCandidateCount)
 
 	// We need to temporarily apply some configuration in general and roll back after parsing the complete configuration.
 	// The loading and downloading of geodata in the parseRules and parseRuleProviders rely on these.
@@ -796,18 +837,22 @@ func parseGeneral(cfg *RawConfig) (*General, error) {
 	if cfg.GlobalClientFingerprint != "" {
 		log.Errorln("The `global-client-fingerprint` configuration is removed, please set `client-fingerprint` directly on the proxy instead")
 	}
-	mode := strings.ToLower(strings.TrimSpace(cfg.SmartDistribution))
-	if mode == "" {
-		mode = "sticky"
+	rawDistribution := cfg.SmartDistribution
+	if strings.TrimSpace(rawDistribution) == "" && !cfg.smartDistributionExplicit {
+		rawDistribution, _ = smart.GetGlobalDefaults()
 	}
-	switch mode {
-	case "sticky", "weighted-random", "weighted-round-robin":
-	default:
-		return nil, fmt.Errorf("invalid smart-distribution %q, must be sticky, weighted-random or weighted-round-robin", mode)
+	mode, err := smart.NormalizeSmartDistribution(rawDistribution)
+	if err != nil {
+		return nil, err
 	}
-	candidateCount := cfg.SmartCandidateCount
-	if candidateCount < 1 {
-		candidateCount = 3
+	candidateCount := smart.SmartCandidateDefault
+	if cfg.SmartCandidateCount != nil {
+		candidateCount, err = smart.ValidateSmartCandidateCount(*cfg.SmartCandidateCount)
+		if err != nil {
+			return nil, err
+		}
+	} else if !cfg.smartCandidateCountExplicit {
+		_, candidateCount = smart.GetGlobalDefaults()
 	}
 	return &General{
 		SocksPreferHost: cfg.SocksPreferHost,
@@ -1012,8 +1057,8 @@ func parseProxies(cfg *RawConfig) (proxies map[string]C.Proxy, providersMap map[
 			if _, exists := mapping["distribution"]; !exists && strings.TrimSpace(cfg.SmartDistribution) != "" {
 				mapping["distribution"] = cfg.SmartDistribution
 			}
-			if _, exists := mapping["candidate-count"]; !exists && cfg.SmartCandidateCount > 0 {
-				mapping["candidate-count"] = cfg.SmartCandidateCount
+			if _, exists := mapping["candidate-count"]; !exists && cfg.SmartCandidateCount != nil {
+				mapping["candidate-count"] = *cfg.SmartCandidateCount
 			}
 		}
 		group, err := outboundgroup.ParseProxyGroup(mapping, proxies, providersMap, AllProxies, AllProviders)

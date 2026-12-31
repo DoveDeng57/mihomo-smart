@@ -70,8 +70,12 @@ func InitCache() {
 		lru.WithAge[string, UnwrapMap](1800),
 	)
 
+	recordCacheSize := globalCacheParams.MaxTargets / 4
+	if recordCacheSize < 500 {
+		recordCacheSize = 500
+	}
 	recordCache = lru.New[string, *AtomicStatsRecord](
-		lru.WithSize[string, *AtomicStatsRecord](globalCacheParams.MaxTargets/4),
+		lru.WithSize[string, *AtomicStatsRecord](recordCacheSize),
 		lru.WithAge[string, *AtomicStatsRecord](300),
 	)
 
@@ -92,31 +96,24 @@ func InitCache() {
 }
 
 func (s *Store) loadPrefetchMap(pathPrefix string) (PrefetchMap, bool) {
-	rawResult, err := s.GetSubBytesByPath(pathPrefix)
-	if err != nil {
+	pm, ok := s.loadPrefetchByFullKey(pathPrefix)
+	if !ok {
 		return PrefetchMap{}, false
 	}
-	for _, data := range rawResult {
-		var pm PrefetchMap
-		if json.Unmarshal(data, &pm) == nil {
-			return pm, true
-		}
-	}
-	return PrefetchMap{}, false
+	return clonePrefetchMap(pm), true
 }
 
-// 存储预取结果
 func (s *Store) StorePrefetchResult(group, config string, target string, asnNumber string, isUDP bool, proxyNames []string, weights []float64) {
 	if target == "" || len(proxyNames) == 0 {
 		return
 	}
 
-	// Merge into the existing record so TCP and UDP results (and ASN refs)
-	// for the same key do not overwrite each other.
-	pm, _ := s.loadPrefetchMap(FormatDBKey(KeyTypePrefetch, config, group, target))
+	gk := groupKey{config: config, group: group}
 	operations := make([]StoreOperation, 0, 2)
-	nodeWeight := NodesWithWeights{Nodes: proxyNames, Weights: weights}
+	nodeWeight := NodesWithWeights{Nodes: append([]string(nil), proxyNames...), Weights: append([]float64(nil), weights...)}
 
+	existing, _ := s.loadPrefetchCached(gk, target)
+	pm := clonePrefetchMap(existing)
 	if isUDP {
 		pm.UDP = nodeWeight
 	} else {
@@ -137,7 +134,8 @@ func (s *Store) StorePrefetchResult(group, config string, target string, asnNumb
 
 	if asnNumber != "" && !CdnASNs[asnNumber] {
 		targetCacheKey := FormatDBKey(KeyTypePrefetch, config, group, target)
-		asnPm, _ := s.loadPrefetchMap(FormatDBKey(KeyTypePrefetch, config, group, asnNumber))
+		asnExisting, _ := s.loadPrefetchCached(gk, asnNumber)
+		asnPm := clonePrefetchMap(asnExisting)
 		if isUDP {
 			asnPm.RefUDP = targetCacheKey
 		} else {
@@ -162,15 +160,17 @@ func (s *Store) StorePrefetchResult(group, config string, target string, asnNumb
 	}
 }
 
-// 获取预取结果
 func (s *Store) GetPrefetchResult(group, config string, target string, asnNumber string, isUDP bool) ([]string, []float64) {
 	if target == "" {
 		return nil, nil
 	}
 
-	loadPM := s.loadPrefetchMap
+	gk := groupKey{config: config, group: group}
 
-	pick := func(pm PrefetchMap) ([]string, []float64) {
+	pick := func(pm *PrefetchMap) ([]string, []float64) {
+		if pm == nil {
+			return nil, nil
+		}
 		var res NodesWithWeights
 		if isUDP {
 			res = pm.UDP
@@ -185,7 +185,7 @@ func (s *Store) GetPrefetchResult(group, config string, target string, asnNumber
 
 	// ASN
 	if asnNumber != "" && !CdnASNs[asnNumber] {
-		if pm, ok := loadPM(FormatDBKey(KeyTypePrefetch, config, group, asnNumber)); ok {
+		if pm, ok := s.loadPrefetchCached(gk, asnNumber); ok {
 			if nodes, weights := pick(pm); nodes != nil {
 				return nodes, weights
 			}
@@ -196,7 +196,7 @@ func (s *Store) GetPrefetchResult(group, config string, target string, asnNumber
 				refKey = pm.RefTCP
 			}
 			if refKey != "" {
-				if refPm, ok := loadPM(refKey); ok {
+				if refPm, ok := s.loadPrefetchByFullKey(refKey); ok {
 					if nodes, weights := pick(refPm); nodes != nil {
 						return nodes, weights
 					}
@@ -206,7 +206,7 @@ func (s *Store) GetPrefetchResult(group, config string, target string, asnNumber
 	}
 
 	// target
-	if pm, ok := loadPM(FormatDBKey(KeyTypePrefetch, config, group, target)); ok {
+	if pm, ok := s.loadPrefetchCached(gk, target); ok {
 		if nodes, weights := pick(pm); nodes != nil {
 			return nodes, weights
 		}
@@ -346,30 +346,36 @@ func (s *Store) UpdateBlockedNodesCache(group, config string, updates map[string
 
 // 调整缓存参数
 func (s *Store) AdjustCacheParameters() {
-	memoryUsage := GetSystemMemoryUsage()
-
-	globalCacheParams.mutex.Lock()
-	defer globalCacheParams.mutex.Unlock()
-
-	isFirstRun := globalCacheParams.LastMemoryUsage == 0
-	needAdjust := isFirstRun
-
-	if !isFirstRun {
-		memoryChanged := math.Abs(memoryUsage-globalCacheParams.LastMemoryUsage) > 0.05
-		needAdjust = memoryChanged
+	usage, ok := memoryUsageForAdjust()
+	if !ok {
+		memoryFallbackWarn()
 	}
-
-	globalCacheParams.LastMemoryUsage = memoryUsage
-
+	globalCacheParams.mutex.Lock()
+	isFirstRun := globalCacheParams.LastMemoryUsage == 0
+	if !ok && !isFirstRun {
+		// Keep the current parameters on failure to avoid wrong scaling or jitter.
+		globalCacheParams.mutex.Unlock()
+		return
+	}
+	if !ok {
+		usage = fallbackMemoryUsage
+	}
+	usage = normalizeMemoryUsage(usage)
+	needAdjust := isFirstRun
+	if !isFirstRun && ok {
+		needAdjust = math.Abs(usage-globalCacheParams.LastMemoryUsage) > 0.05
+	}
+	globalCacheParams.LastMemoryUsage = usage
 	if !needAdjust && !isFirstRun {
+		globalCacheParams.mutex.Unlock()
 		return
 	}
 
-	if memoryUsage > 0.9 {
+	if usage > 0.9 {
 		globalCacheParams.MaxTargets = MinTargetsLimit
 		globalCacheParams.BatchSaveThreshold = MinBatchThreshLimit
 	} else {
-		adjustFactor := (1 - memoryUsage) * 0.5
+		adjustFactor := (1 - usage) * 0.5
 		globalCacheParams.MaxTargets = MinTargetsLimit + int(float64(MaxTargetsLimit-MinTargetsLimit)*adjustFactor)
 		globalCacheParams.BatchSaveThreshold = MinBatchThreshLimit + int(float64(MaxBatchThreshLimit-MinBatchThreshLimit)*adjustFactor)
 	}
@@ -382,21 +388,21 @@ func (s *Store) AdjustCacheParameters() {
 	if cacheSize < 1 {
 		cacheSize = 1
 	}
-	// Resize in place instead of replacing the package-level pointers, which is
-	// not synchronized with concurrent readers and writers of the caches.
 	targetCache.Resize(cacheSize)
 	unwrapCache.Resize(cacheSize)
-	recordCache.Resize(cacheSize)
+	recordCacheSize := globalCacheParams.MaxTargets / 4
+	if recordCacheSize < 500 {
+		recordCacheSize = 500
+	}
+	recordCache.Resize(recordCacheSize)
 	dbResultCache.Resize(cacheSize)
 	blockedNodesCache.Resize(cacheSize)
 	hostStatusCache.Resize(cacheSize)
+	globalCacheParams.mutex.Unlock()
 	go s.FlushQueue(true)
 }
 
-// 按级别清理内存缓存
 func (s *Store) clearCache(level string, config string, group string) {
-	s.FlushQueue(true)
-
 	if level == "all" {
 		targetCache.Clear()
 		unwrapCache.Clear()
@@ -404,6 +410,7 @@ func (s *Store) clearCache(level string, config string, group string) {
 		dbResultCache.Clear()
 		blockedNodesCache.Clear()
 		hostStatusCache.Clear()
+		groupIndex.clear()
 		return
 	}
 
@@ -418,13 +425,14 @@ func (s *Store) clearCache(level string, config string, group string) {
 		blockedNodesCache.RemoveByKeyPrefix(FormatDBKey(config) + "/")
 		hostStatusCache.RemoveByKeyPrefix(FormatDBKey(KeyTypeHostFailures, config) + "/")
 	} else if level == "group" {
-		groupKey := FormatDBKey(config, group) // "smart/{config}/{group}"
-		unwrapCache.RemoveByKeyPrefix(groupKey + "/")
+		groupKeyStr := FormatDBKey(config, group)
+		unwrapCache.RemoveByKeyPrefix(groupKeyStr + "/")
 		recordCache.RemoveByKeyPrefix(FormatDBKey(KeyTypeStats, config, group) + "/")
 		for _, kt := range []string{KeyTypeStats, KeyTypeNode, KeyTypePrefetch, KeyTypeRanking, KeyTypeHostFailures} {
 			dbResultCache.Delete(FormatDBKey(kt, config, group))
 		}
-		blockedNodesCache.Delete(groupKey)
+		blockedNodesCache.Delete(groupKeyStr)
 		hostStatusCache.RemoveByKeyPrefix(FormatDBKey(KeyTypeHostFailures, config, group) + "/")
 	}
+	groupIndex.invalidateMatching(level, config, group)
 }

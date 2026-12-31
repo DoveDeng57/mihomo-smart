@@ -148,7 +148,7 @@ func NewTCPTracker(conn C.Conn, manager *Manager, metadata *C.Metadata, rule C.R
 
 	trackerUUID := utils.NewUUIDV4()
 
-	metadata.UUID = trackerUUID.String()
+	metadata.SetUUID(trackerUUID.String())
 
 	t := &tcpTracker{
 		Conn:    conn,
@@ -253,7 +253,7 @@ func NewUDPTracker(conn C.PacketConn, manager *Manager, metadata *C.Metadata, ru
 
 	trackerUUID := utils.NewUUIDV4()
 
-	metadata.UUID = trackerUUID.String()
+	metadata.SetUUID(trackerUUID.String())
 
 	ut := &udpTracker{
 		PacketConn: conn,

@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/metacubex/mihomo/component/smart"
@@ -19,22 +20,50 @@ var (
 	smartCollector *DataCollector
 )
 
-type DataCollector struct {
-	mutex              sync.Mutex
-	sampleCount        int
-	dataPath           string
-	file               *os.File
-	writer             *csv.Writer
-	configured         bool
-	closed             bool
-	smartCollectorSize int64
-	lastFileCheck      time.Time
-}
-
 const (
 	defaultSmartCollectorSize = 100 * 1024 * 1024
 	expectedColumns           = MaxFeatureSize + 10
+	collectorQueueCapacity    = 1024
+	collectorCloseWait        = 2 * time.Second
 )
+
+type DataCollector struct {
+	dataPath           string
+	smartCollectorSize int64
+
+	queue      chan []string
+	done       chan struct{}
+	writerDone chan struct{}
+	enqueueMu  sync.Mutex
+	closed     bool
+	closedFlag atomic.Bool
+	dropped    atomic.Int64
+
+	warnMu   sync.Mutex
+	warnLast time.Time
+
+	ioMu          sync.Mutex
+	sampleCount   int
+	file          *os.File
+	writer        *csv.Writer
+	configured    bool
+	lastFileCheck time.Time
+}
+
+func newDataCollector(dataPath string, size int64) *DataCollector {
+	if size <= 0 {
+		size = defaultSmartCollectorSize
+	}
+	c := &DataCollector{
+		dataPath:           dataPath,
+		smartCollectorSize: size,
+		queue:              make(chan []string, collectorQueueCapacity),
+		done:               make(chan struct{}),
+		writerDone:         make(chan struct{}),
+	}
+	go c.writerLoop()
+	return c
+}
 
 func InitCollector(collectSize float64) {
 	var smartCollectorSize int64
@@ -44,10 +73,7 @@ func InitCollector(collectSize float64) {
 		smartCollectorSize = defaultSmartCollectorSize
 	}
 
-	collector := &DataCollector{
-		dataPath:           filepath.Join(C.Path.HomeDir(), "smart_weight_data.csv"),
-		smartCollectorSize: smartCollectorSize,
-	}
+	collector := newDataCollector(filepath.Join(C.Path.HomeDir(), "smart_weight_data.csv"), smartCollectorSize)
 
 	collectMutex.Lock()
 	old := smartCollector
@@ -65,46 +91,33 @@ func GetCollector() *DataCollector {
 	return smartCollector
 }
 
-func (c *DataCollector) AddSample(input *smart.ModelInput, metadata *C.Metadata, actualWeight float64, weightSource string) {
+// Dropped returns the number of samples dropped because the async queue was
+// full or the collector was closed.
+func (c *DataCollector) Dropped() int64 {
 	if c == nil {
+		return 0
+	}
+	return c.dropped.Load()
+}
+
+func (c *DataCollector) warnDrop(dropped int64) {
+	now := time.Now()
+	c.warnMu.Lock()
+	if c.warnLast.IsZero() || now.Sub(c.warnLast) >= 10*time.Second {
+		c.warnLast = now
+		c.warnMu.Unlock()
+		log.Warnln("[Smart] Data collector queue full, dropped %d samples", dropped)
 		return
 	}
+	c.warnMu.Unlock()
+}
 
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
-	if c.closed {
+func (c *DataCollector) AddSample(input *smart.ModelInput, metadata *C.Metadata, actualWeight float64, weightSource string) {
+	if c == nil || input == nil || metadata == nil {
 		return
 	}
-
-	if c.configured && time.Since(c.lastFileCheck) > 5*time.Second {
-		c.lastFileCheck = time.Now()
-		if _, err := os.Stat(c.dataPath); os.IsNotExist(err) {
-			log.Infoln("[Smart] Data file was deleted, reinitializing collector")
-			c.configured = false
-			if c.file != nil {
-				c.file.Close()
-				c.file = nil
-			}
-			c.writer = nil
-		}
-	}
-
-	// 检查文件大小限制
-	if c.file != nil {
-		stat, err := c.file.Stat()
-		if err == nil && stat.Size() > c.smartCollectorSize {
-			log.Infoln("[Smart] Maximum file size limit reached (%d MB), stopping data collection", c.smartCollectorSize/(1024*1024))
-			return
-		}
-	}
-
-	if !c.configured {
-		err := c.initializeWriter()
-		if err != nil {
-			log.Warnln("[Smart] Failed to initialize training data collector: %v", err)
-			return
-		}
+	if c.closedFlag.Load() {
+		return
 	}
 
 	features := prepareFeatures(input)
@@ -127,8 +140,8 @@ func (c *DataCollector) AddSample(input *smart.ModelInput, metadata *C.Metadata,
 	}
 
 	var dstASN string
-	if metadata.DstIPASN != "" {
-		dstASN = metadata.DstIPASN
+	if asn := metadata.GetDstIPASN(); asn != "" {
+		dstASN = asn
 	} else {
 		dstASN = "unknown"
 	}
@@ -165,6 +178,75 @@ func (c *DataCollector) AddSample(input *smart.ModelInput, metadata *C.Metadata,
 
 	if len(sample) != expectedColumns {
 		return
+	}
+
+	c.enqueueMu.Lock()
+	if c.closed {
+		c.enqueueMu.Unlock()
+		return
+	}
+	select {
+	case c.queue <- sample:
+		c.enqueueMu.Unlock()
+	default:
+		c.enqueueMu.Unlock()
+		dropped := c.dropped.Add(1)
+		c.warnDrop(dropped)
+	}
+}
+
+func (c *DataCollector) writerLoop() {
+	defer close(c.writerDone)
+	for {
+		select {
+		case sample := <-c.queue:
+			c.writeSample(sample)
+		case <-c.done:
+			for {
+				select {
+				case sample := <-c.queue:
+					c.writeSample(sample)
+				default:
+					c.finishWriter()
+					return
+				}
+			}
+		}
+	}
+}
+
+func (c *DataCollector) writeSample(sample []string) {
+	c.ioMu.Lock()
+	defer c.ioMu.Unlock()
+
+	if c.configured && time.Since(c.lastFileCheck) > 5*time.Second {
+		c.lastFileCheck = time.Now()
+		if _, err := os.Stat(c.dataPath); os.IsNotExist(err) {
+			log.Infoln("[Smart] Data file was deleted, reinitializing collector")
+			c.configured = false
+			if c.file != nil {
+				c.file.Close()
+				c.file = nil
+			}
+			c.writer = nil
+		}
+	}
+
+	// 检查文件大小限制
+	if c.file != nil {
+		stat, err := c.file.Stat()
+		if err == nil && stat.Size() > c.smartCollectorSize {
+			log.Infoln("[Smart] Maximum file size limit reached (%d MB), stopping data collection", c.smartCollectorSize/(1024*1024))
+			return
+		}
+	}
+
+	if !c.configured {
+		err := c.initializeWriter()
+		if err != nil {
+			log.Warnln("[Smart] Failed to initialize training data collector: %v", err)
+			return
+		}
 	}
 
 	if err := c.writer.Write(sample); err != nil {
@@ -298,42 +380,48 @@ func (c *DataCollector) Flush() error {
 	if c == nil {
 		return nil
 	}
-
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
+	c.ioMu.Lock()
+	defer c.ioMu.Unlock()
 	if c.writer != nil {
 		c.writer.Flush()
 	}
-
 	return nil
+}
+
+func (c *DataCollector) finishWriter() {
+	c.ioMu.Lock()
+	defer c.ioMu.Unlock()
+	if c.writer != nil {
+		c.writer.Flush()
+	}
+	if c.file != nil {
+		_ = c.file.Close()
+		c.file = nil
+	}
+	c.writer = nil
+	c.configured = false
 }
 
 func (c *DataCollector) Close() error {
 	if c == nil {
 		return nil
 	}
-
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
+	c.enqueueMu.Lock()
 	if c.closed {
+		c.enqueueMu.Unlock()
 		return nil
 	}
 	c.closed = true
+	c.closedFlag.Store(true)
+	close(c.done)
+	c.enqueueMu.Unlock()
 
-	if c.writer != nil {
-		c.writer.Flush()
+	select {
+	case <-c.writerDone:
+	case <-time.After(collectorCloseWait):
+		log.Warnln("[Smart] Data collector close timed out, some samples may not be flushed")
 	}
-
-	var err error
-	if c.file != nil {
-		err = c.file.Close()
-		c.file = nil
-	}
-	c.writer = nil
-	c.configured = false
-	return err
+	return nil
 }
 
 func CloseAllCollectors() {

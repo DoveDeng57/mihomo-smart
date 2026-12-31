@@ -1,7 +1,6 @@
 package smart
 
 import (
-	"container/heap"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +20,19 @@ var (
 	shardedLocks     [1024]*sync.RWMutex
 	shardedLocksOnce sync.Once
 )
+
+var recordCreateLocks [1024]sync.Mutex
+
+func recordCreateLock(key string) *sync.Mutex {
+	const fnvOffset32 uint32 = 2166136261
+	const fnvPrime32 uint32 = 16777619
+	h := fnvOffset32
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= fnvPrime32
+	}
+	return &recordCreateLocks[h&1023]
+}
 
 type StatsRecord struct {
 	Success            int64              `json:"success"`
@@ -133,6 +145,14 @@ func GetTargetNodeLock(target, group, proxy string) *sync.RWMutex {
 
 // 获取或创建原子记录
 func (s *Store) GetOrCreateAtomicRecord(cacheKey string, group, config, target, proxy string) *AtomicStatsRecord {
+	if value, ok := recordCache.Get(cacheKey); ok {
+		return value
+	}
+
+	createLock := recordCreateLock(cacheKey)
+	createLock.Lock()
+	defer createLock.Unlock()
+
 	if value, ok := recordCache.Get(cacheKey); ok {
 		return value
 	}
@@ -558,83 +578,38 @@ func (s *Store) GetBestProxyForTarget(group, config, target, asnNumber string, i
 
 	now := time.Now().Unix()
 	minDecay := 0.4
-
-	getTimeDecay := func(lastUsedTime int64) float64 {
-		return GetTimeDecayWithCache(lastUsedTime, now, minDecay)
-	}
-
-	allStatsMap, err := s.GetAllStats(group, config)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	weightType := WeightTypeTCP
-	if isUDP {
-		weightType = WeightTypeUDP
-	}
+	gk := groupKey{config: config, group: group}
 
 	nodesWithWeight := make(map[string]float64)
 
-	// 优先使用 ASN
+	// ???? ASN
 	if asnNumber != "" && !CdnASNs[asnNumber] {
-		asnWeightType := WeightTypeTCPASN + ":" + asnNumber
-		if isUDP {
-			asnWeightType = WeightTypeUDPASN + ":" + asnNumber
+		st, err := s.ensureFullGroupStats(gk)
+		if err != nil {
+			return nil, nil, err
 		}
-
-		nodeCounts := make(map[string]int64)
-
-		for _, mapStats := range allStatsMap {
-			for nodeName, data := range mapStats {
-				var record StatsRecord
-				if json.Unmarshal(data, &record) != nil {
-					continue
-				}
-				if record.Weights == nil {
-					continue
-				}
-
-				weight, ok := record.Weights[asnWeightType]
-				if !ok || weight <= 0 {
-					continue
-				}
-
-				timeDecay := getTimeDecay(record.LastUsed)
-				decayedWeight := weight * timeDecay
-				nodesWithWeight[nodeName] += decayedWeight
-				nodeCounts[nodeName]++
-			}
-		}
-
-		for nodeName, sum := range nodesWithWeight {
-			if count := nodeCounts[nodeName]; count > 0 {
-				nodesWithWeight[nodeName] = sum / float64(count)
+		for node, weight := range st.computeASNWeights(asnNumber, isUDP, now, minDecay) {
+			if weight > 0 {
+				nodesWithWeight[node] = weight
 			}
 		}
 	} else {
-		var mapStats map[string][]byte
-		if stats, ok := allStatsMap[target]; ok {
-			mapStats = stats
-		} else {
-			if stats, err := s.GetStatsForTarget(group, config, target, ""); err == nil {
-				mapStats = stats
-			}
+		weightType := WeightTypeTCP
+		if isUDP {
+			weightType = WeightTypeUDP
 		}
-
-		for nodeName, data := range mapStats {
-			var record StatsRecord
-			if json.Unmarshal(data, &record) != nil {
+		entries, err := s.getTargetEntries(gk, target)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, ne := range entries {
+			if ne.entry == nil || ne.entry.weights == nil {
 				continue
 			}
-			var weight float64
-			if record.Weights != nil {
-				weight = record.Weights[weightType]
-			}
+			weight := ne.entry.weights[weightType]
 			if weight > 0 {
-				timeDecay := getTimeDecay(record.LastUsed)
-				// weight maybe is all target ASNs average weight because of avgASNWeight()
-				decayedWeight := weight * timeDecay
-				nodesWithWeight[nodeName] = decayedWeight
+				timeDecay := GetTimeDecayWithCache(ne.entry.lastUsed, now, minDecay)
+				nodesWithWeight[ne.node] = weight * timeDecay
 			}
 		}
 	}
@@ -680,64 +655,61 @@ func (h *targetMinHeap) Pop() interface{} {
 }
 
 func (s *Store) GetActiveTargets(group, config string, limit int) []ActiveTarget {
-	allStats, err := s.GetAllStats(group, config)
-	if err != nil || len(allStats) == 0 {
+	gk := groupKey{config: config, group: group}
+	st, err := s.ensureFullGroupStats(gk)
+	if err != nil {
 		return nil
 	}
+	return s.activeTargetsFromState(st, limit)
+}
 
-	h := &targetMinHeap{}
-	heap.Init(h)
-
+func (s *Store) activeTargetsFromState(st *groupState, limit int) []ActiveTarget {
 	type seenKey struct {
 		target, asn string
 		isUDP       bool
 	}
 	seen := make(map[seenKey]int64)
 
-	for target, nodeStats := range allStats {
-		var maxLastUsed int64
+	st.mu.RLock()
+	for target, nodeStats := range st.stats {
 		// key: "asn:is_udp", value: lastUsed
 		activeCombinations := make(map[string]int64)
 
-		for _, data := range nodeStats {
-			var record StatsRecord
-			if json.Unmarshal(data, &record) != nil {
+		for _, entry := range nodeStats {
+			if entry == nil || len(entry.weights) == 0 {
 				continue
 			}
-			if record.LastUsed > maxLastUsed {
-				maxLastUsed = record.LastUsed
-			}
-			if record.Weights == nil {
-				continue
-			}
+			lastUsed := entry.lastUsed
 
-			if w, ok := record.Weights[WeightTypeTCP]; ok && w > 0 {
+			if w, ok := entry.weights[WeightTypeTCP]; ok && w > 0 {
 				key := ":false"
-				if last, exists := activeCombinations[key]; !exists || record.LastUsed > last {
-					activeCombinations[key] = record.LastUsed
+				if last, exists := activeCombinations[key]; !exists || lastUsed > last {
+					activeCombinations[key] = lastUsed
 				}
 			}
-			if w, ok := record.Weights[WeightTypeUDP]; ok && w > 0 {
+			if w, ok := entry.weights[WeightTypeUDP]; ok && w > 0 {
 				key := ":true"
-				if last, exists := activeCombinations[key]; !exists || record.LastUsed > last {
-					activeCombinations[key] = record.LastUsed
+				if last, exists := activeCombinations[key]; !exists || lastUsed > last {
+					activeCombinations[key] = lastUsed
 				}
 			}
 
-			// 处理 ASN 权重
-			for key, weight := range record.Weights {
-				if strings.HasPrefix(key, WeightTypeTCPASN) && weight > 0 {
-					if _, asn, ok := strings.Cut(key, ":"); ok {
+			for key, weight := range entry.weights {
+				if weight <= 0 {
+					continue
+				}
+				if strings.HasPrefix(key, WeightTypeTCPASN) {
+					if _, asn, ok := strings.Cut(key, ":"); ok && asn != "" {
 						combKey := asn + ":false"
-						if last, exists := activeCombinations[combKey]; !exists || record.LastUsed > last {
-							activeCombinations[combKey] = record.LastUsed
+						if last, exists := activeCombinations[combKey]; !exists || lastUsed > last {
+							activeCombinations[combKey] = lastUsed
 						}
 					}
-				} else if strings.HasPrefix(key, WeightTypeUDPASN) && weight > 0 {
-					if _, asn, ok := strings.Cut(key, ":"); ok {
+				} else if strings.HasPrefix(key, WeightTypeUDPASN) {
+					if _, asn, ok := strings.Cut(key, ":"); ok && asn != "" {
 						combKey := asn + ":true"
-						if last, exists := activeCombinations[combKey]; !exists || record.LastUsed > last {
-							activeCombinations[combKey] = record.LastUsed
+						if last, exists := activeCombinations[combKey]; !exists || lastUsed > last {
+							activeCombinations[combKey] = lastUsed
 						}
 					}
 				}
@@ -767,27 +739,35 @@ func (s *Store) GetActiveTargets(group, config string, limit int) []ActiveTarget
 			sk := seenKey{target, asn, isUDP}
 			if existingLast, exists := seen[sk]; !exists || lastUsed > existingLast {
 				seen[sk] = lastUsed
-				heap.Push(h, ActiveTarget{
-					Target:   target,
-					ASN:      asn,
-					IsUDP:    isUDP,
-					LastUsed: lastUsed,
-				})
-				if h.Len() > limit {
-					heap.Pop(h)
-				}
 			}
 		}
 	}
+	st.mu.RUnlock()
 
-	sorted := make([]ActiveTarget, 0, h.Len())
-	for h.Len() > 0 {
-		sorted = append(sorted, heap.Pop(h).(ActiveTarget))
+	sorted := make([]ActiveTarget, 0, len(seen))
+	for sk, lastUsed := range seen {
+		sorted = append(sorted, ActiveTarget{
+			Target:   sk.target,
+			ASN:      sk.asn,
+			IsUDP:    sk.isUDP,
+			LastUsed: lastUsed,
+		})
 	}
-	for i, j := 0, len(sorted)-1; i < j; i, j = i+1, j-1 {
-		sorted[i], sorted[j] = sorted[j], sorted[i]
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].LastUsed != sorted[j].LastUsed {
+			return sorted[i].LastUsed < sorted[j].LastUsed
+		}
+		if sorted[i].Target != sorted[j].Target {
+			return sorted[i].Target < sorted[j].Target
+		}
+		if sorted[i].ASN != sorted[j].ASN {
+			return sorted[i].ASN < sorted[j].ASN
+		}
+		return !sorted[i].IsUDP && sorted[j].IsUDP
+	})
+	if limit > 0 && len(sorted) > limit {
+		sorted = sorted[len(sorted)-limit:]
 	}
-
 	return sorted
 }
 
@@ -804,7 +784,11 @@ func (s *Store) RunPrefetch(group, config string, proxyMap map[string]bool) int 
 	prefetchLimit := globalCacheParams.MaxTargets / 2
 	globalCacheParams.mutex.RUnlock()
 
-	activeTargets := s.GetActiveTargets(group, config, prefetchLimit)
+	st, err := s.ensureFullGroupStats(groupKey{config: config, group: group})
+	if err != nil {
+		return 0
+	}
+	activeTargets := s.activeTargetsFromState(st, prefetchLimit)
 
 	type prefetchItem struct {
 		target      string
@@ -938,6 +922,7 @@ func (s *Store) RunPrefetch(group, config string, proxyMap map[string]bool) int 
 					targetNodeExistsCache[item.target] = nodeExistsMap
 				}
 
+				gk := groupKey{config: config, group: group}
 				for node := range finalNodeMap {
 					if !proxyMap[node] && finalNodeMap[node] > AllowedWeight {
 						delete(finalNodeMap, node)
@@ -945,9 +930,7 @@ func (s *Store) RunPrefetch(group, config string, proxyMap map[string]bool) int 
 					}
 					exists, checked := nodeExistsMap[node]
 					if !checked {
-						if nodeStats, err := s.GetStatsForTarget(group, config, item.target, node); err == nil && len(nodeStats) > 0 {
-							exists = true
-						}
+						exists = s.statsNodeExists(gk, item.target, node)
 						nodeExistsMap[node] = exists
 					}
 					if !exists {
@@ -994,24 +977,26 @@ func (s *Store) RunPrefetch(group, config string, proxyMap map[string]bool) int 
 
 		prefetchCount++
 
-		nodeWeightPairs := make([]string, len(sortedNodes))
-		for i := range sortedNodes {
-			nodeWeightPairs[i] = fmt.Sprintf("%s: %.2f", sortedNodes[i], sortedWeights[i])
-		}
-
-		if len(oldNodes) == 0 {
-			log.Debugln("[SmartStore] Prefetching for group [%s]: network: [%s] => target: [%s] => result: [%s] (no old result)",
-				group, networkType, target, strings.Join(nodeWeightPairs, ", "))
-		} else if cacheHit {
-			log.Debugln("[SmartStore] Prefetching for group [%s]: network: [%s] => target: [%s] => result: [%s] (from cache)",
-				group, networkType, target, strings.Join(nodeWeightPairs, ", "))
-		} else if needUpdate {
-			oldNodeWeightPairs := make([]string, len(oldNodes))
-			for i := range oldNodes {
-				oldNodeWeightPairs[i] = fmt.Sprintf("%s: %.2f", oldNodes[i], oldWeights[i])
+		if log.Level() <= log.DEBUG {
+			nodeWeightPairs := make([]string, len(sortedNodes))
+			for i := range sortedNodes {
+				nodeWeightPairs[i] = fmt.Sprintf("%s: %.2f", sortedNodes[i], sortedWeights[i])
 			}
-			log.Debugln("[SmartStore] Prefetching for group [%s]: network: [%s] => target: [%s] => result: [%s] (updated from old: [%s])",
-				group, networkType, target, strings.Join(nodeWeightPairs, ", "), strings.Join(oldNodeWeightPairs, ", "))
+
+			if len(oldNodes) == 0 {
+				log.Debugln("[SmartStore] Prefetching for group [%s]: network: [%s] => target: [%s] => result: [%s] (no old result)",
+					group, networkType, target, strings.Join(nodeWeightPairs, ", "))
+			} else if cacheHit {
+				log.Debugln("[SmartStore] Prefetching for group [%s]: network: [%s] => target: [%s] => result: [%s] (from cache)",
+					group, networkType, target, strings.Join(nodeWeightPairs, ", "))
+			} else if needUpdate {
+				oldNodeWeightPairs := make([]string, len(oldNodes))
+				for i := range oldNodes {
+					oldNodeWeightPairs[i] = fmt.Sprintf("%s: %.2f", oldNodes[i], oldWeights[i])
+				}
+				log.Debugln("[SmartStore] Prefetching for group [%s]: network: [%s] => target: [%s] => result: [%s] (updated from old: [%s])",
+					group, networkType, target, strings.Join(nodeWeightPairs, ", "), strings.Join(oldNodeWeightPairs, ", "))
+			}
 		}
 	}
 
@@ -1068,59 +1053,42 @@ func (s *Store) GetNodeStates(group, config string) (map[string][]byte, error) {
 func (s *Store) GetStatsForTarget(group, config, target, proxy string) (map[string][]byte, error) {
 	result := make(map[string][]byte)
 
-	var pathPrefix string
 	if proxy != "" {
-		pathPrefix = FormatDBKey(KeyTypeStats, config, group, target, proxy)
-	} else {
-		pathPrefix = FormatDBKey(KeyTypeStats, config, group, target)
+		key := FormatDBKey(KeyTypeStats, config, group, target, proxy)
+		if op, ok := globalQueue.get(key); ok && op.Type == OpSaveStats {
+			result[proxy] = append([]byte(nil), op.Data...)
+			return result, nil
+		}
+		if data, err := s.DBViewGetItem(key); err == nil {
+			result[proxy] = data
+		}
+		return result, nil
 	}
 
-	rawResult, err := s.GetSubBytesByPath(pathPrefix)
+	gk := groupKey{config: config, group: group}
+	entries, err := s.getTargetEntries(gk, target)
 	if err != nil {
 		return nil, err
 	}
-
-	if proxy != "" {
-		for _, data := range rawResult {
-			result[proxy] = data
+	for _, ne := range entries {
+		if ne.entry == nil {
+			continue
 		}
-	} else {
-		for fullPath, data := range rawResult {
-			nodeName := UnescapeKeySegment(fullPath[strings.LastIndexByte(fullPath, '/')+1:])
-			result[nodeName] = data
-		}
+		data := make([]byte, len(ne.entry.raw))
+		copy(data, ne.entry.raw)
+		result[ne.node] = data
 	}
-
 	return result, nil
 }
 
 // 获取所有统计数据
 func (s *Store) GetAllStats(group, config string) (map[string]map[string][]byte, error) {
-	pathPrefix := FormatDBKey(KeyTypeStats, config, group)
-
-	result := make(map[string]map[string][]byte)
-
-	rawResult, err := s.GetSubBytesByPath(pathPrefix)
+	gk := groupKey{config: config, group: group}
+	st, err := s.ensureFullGroupStats(gk)
 	if err != nil {
 		return nil, err
 	}
-
-	for fullPath, data := range rawResult {
-		if strings.Count(fullPath, "/") < 5 {
-			continue
-		}
-		lastSlash := strings.LastIndexByte(fullPath, '/')
-		node := UnescapeKeySegment(fullPath[lastSlash+1:])
-		prevSlash := strings.LastIndexByte(fullPath[:lastSlash], '/')
-		target := UnescapeKeySegment(fullPath[prevSlash+1 : lastSlash])
-
-		if _, ok := result[target]; !ok {
-			result[target] = make(map[string][]byte)
-		}
-		result[target][node] = data
-	}
-
-	return result, nil
+	return st.allStatsCopy(), nil
 }
 
 // 获取缓存中的所有组名
@@ -1752,10 +1720,24 @@ func (s *Store) RemoveNodesData(group, config string, nodes []string) error {
 		s.DBBatchDeletePrefix(nodeStateKeys, true)
 	}
 
+	// Invalidate all derived caches and index entries for this group so that
+	// removed nodes cannot be returned from stale views.
+	groupIndex.invalidate(groupKey{config: config, group: group})
+	clearGroupDerivedCaches(config, group)
 	return firstErr
 }
 
 // 清理旧的记录
+func clearGroupDerivedCaches(config, group string) {
+	recordCache.RemoveByKeyPrefix(FormatDBKey(KeyTypeStats, config, group) + "/")
+	unwrapCache.RemoveByKeyPrefix(FormatDBKey(config, group) + "/")
+	blockedNodesCache.Delete(FormatDBKey(config, group))
+	hostStatusCache.RemoveByKeyPrefix(FormatDBKey(KeyTypeHostFailures, config, group) + "/")
+	for _, kt := range []string{KeyTypeStats, KeyTypeNode, KeyTypePrefetch, KeyTypeRanking, KeyTypeHostFailures} {
+		dbResultCache.Delete(FormatDBKey(kt, config, group))
+	}
+}
+
 func (s *Store) CleanupOldRecords(group, config string) {
 	keyTypes := []string{KeyTypeStats, KeyTypePrefetch, KeyTypeHostFailures}
 

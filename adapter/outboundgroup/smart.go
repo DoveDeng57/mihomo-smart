@@ -24,7 +24,6 @@ import (
 	"github.com/metacubex/mihomo/common/callback"
 	N "github.com/metacubex/mihomo/common/net"
 	"github.com/metacubex/mihomo/common/xsync"
-	"github.com/metacubex/mihomo/component/geodata"
 	"github.com/metacubex/mihomo/component/mmdb"
 	"github.com/metacubex/mihomo/component/profile/cachefile"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -78,23 +77,31 @@ type SmartOption struct {
 	PreferASN      bool    `group:"prefer-asn,omitempty"`
 	Distribution   string  `group:"distribution,omitempty"`
 	CandidateCount int     `group:"candidate-count,omitempty"`
+
+	// CandidateCountSet records whether candidate-count was explicitly
+	// present in the group configuration (so explicit invalid values error
+	// instead of falling back to defaults).
+	CandidateCountSet bool `group:"-"`
 }
 
 type Smart struct {
 	*GroupBase
 	store *smart.Store
 
-	wg     sync.WaitGroup
-	ctx    context.Context
-	cancel context.CancelFunc
+	lifecycleMu sync.Mutex
+	started     bool
+	closed      bool
+	ctx         context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
 
 	configName     string
+	selectedMu     sync.RWMutex
 	selected       string
 	testUrl        string
 	expectedStatus string
 	disableUDP     bool
 
-	weightModel    *lightgbm.WeightModel
 	policyPriority []priorityRule
 	priorityCache  xsync.Map[string, float64]
 	sampleRate     float64
@@ -107,10 +114,32 @@ type Smart struct {
 	rrCurrent      map[string]*rrState
 	degradedConns  xsync.Map[string, bool]
 
-	statsMutex  sync.Mutex
-	statsClosed bool
-	statsWG     sync.WaitGroup
+	statsMu            sync.Mutex
+	statsState         int
+	statsWG            sync.WaitGroup
+	statsQueueDropped  atomic.Int64
+	statsClosedDropped atomic.Int64
+	statsCloseWait     time.Duration
+	statsJobHook       func()
+
+	probe            *probeScheduler
+	probeCooldown    time.Duration
+	statusTestFunc   func(ctx context.Context, proxy C.Proxy, host string) (uint16, bool, error)
+	fallbackWarnMu   sync.Mutex
+	fallbackWarnLast time.Time
+
+	closeDone     chan struct{}
+	statsWarnMu   sync.Mutex
+	statsWarnLast time.Time
 }
+
+const (
+	statsStateRunning = iota
+	statsStateClosing
+	statsStateClosed
+
+	defaultStatsCloseWait = 2 * time.Second
+)
 
 type dialResult struct {
 	proxyIndex  int
@@ -121,7 +150,7 @@ type dialResult struct {
 
 type connectionStatsJob struct {
 	smart              *Smart
-	metadata           *C.Metadata
+	meta               C.StatsMetadata
 	proxy              C.Proxy
 	connectTime        int64
 	latency            int64
@@ -167,20 +196,7 @@ func startStatsWorkers() {
 		for i := 0; i < workerCount; i++ {
 			go func() {
 				for job := range statsJobs {
-					job.smart.recordConnectionStats(
-						job.metadata,
-						job.proxy,
-						job.connectTime,
-						job.latency,
-						job.uploadTotal,
-						job.downloadTotal,
-						job.maxUploadRate,
-						job.maxDownloadRate,
-						job.connectionDuration,
-						job.tcpStats,
-						job.err,
-					)
-					job.smart.statsWG.Done()
+					job.smart.processConnectionStatsJob(job)
 				}
 			}()
 		}
@@ -191,18 +207,21 @@ func (s *Smart) submitConnectionStats(job connectionStatsJob) {
 	startStatsWorkers()
 
 	job.smart = s
-	s.statsMutex.Lock()
-	if s.statsClosed {
-		s.statsMutex.Unlock()
+	s.statsMu.Lock()
+	if s.statsState != statsStateRunning {
+		s.statsMu.Unlock()
+		s.statsClosedDropped.Add(1)
 		return
 	}
 	s.statsWG.Add(1)
-	s.statsMutex.Unlock()
+	s.statsMu.Unlock()
 
 	select {
 	case statsJobs <- job:
 	default:
 		s.statsWG.Done()
+		dropped := s.statsQueueDropped.Add(1)
+		s.warnStatsQueueDrop(dropped)
 	}
 }
 
@@ -212,6 +231,24 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 	}
 
 	configName := getConfigFilename()
+
+	distribution, err := smart.NormalizeSmartDistribution(smartOption.Distribution)
+	if err != nil {
+		return nil, err
+	}
+
+	candidateCount := smart.SmartCandidateDefault
+	if smartOption.CandidateCountSet {
+		candidateCount, err = smart.ValidateSmartCandidateCount(smartOption.CandidateCount)
+		if err != nil {
+			return nil, err
+		}
+	} else if smartOption.CandidateCount > 0 {
+		candidateCount, err = smart.ValidateSmartCandidateCount(smartOption.CandidateCount)
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	s := &Smart{
 		GroupBase: NewGroupBase(GroupBaseOption{
@@ -227,6 +264,7 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 			EmptyFallback:  emptyFallback,
 			Providers:      providers,
 		}),
+		store:          cachefile.GetSmartStore(),
 		testUrl:        option.URL,
 		expectedStatus: option.ExpectedStatus,
 		configName:     configName,
@@ -236,21 +274,9 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 		useLightGBM:    smartOption.UseLightGBM,
 		collectData:    smartOption.CollectData,
 		preferASN:      smartOption.PreferASN,
-		distribution:   "sticky",
-		candidateCount: 3,
+		distribution:   distribution,
+		candidateCount: candidateCount,
 		rrCurrent:      make(map[string]*rrState),
-	}
-
-	if mode := strings.ToLower(strings.TrimSpace(smartOption.Distribution)); mode != "" {
-		switch mode {
-		case "sticky", "weighted-random", "weighted-round-robin":
-			s.distribution = mode
-		default:
-			return nil, fmt.Errorf("invalid smart distribution %q", smartOption.Distribution)
-		}
-	}
-	if smartOption.CandidateCount > 0 {
-		s.candidateCount = smartOption.CandidateCount
 	}
 
 	if smartOption.SampleRate > 0 && smartOption.SampleRate <= 1 {
@@ -260,8 +286,6 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 	if smartOption.PolicyPriority != "" {
 		applyPolicyPriority(s, smartOption.PolicyPriority)
 	}
-
-	s.InitSmart()
 
 	return s, nil
 }
@@ -339,7 +363,7 @@ func (s *Smart) singleDialContext(ctx context.Context, proxy C.Proxy, metadata *
 		}
 		if !errors.Is(err, context.Canceled) {
 			s.submitConnectionStats(connectionStatsJob{
-				metadata:    metadata,
+				meta:        metadata.SnapshotForStats(),
 				proxy:       proxy,
 				connectTime: connectTime,
 				err:         err,
@@ -410,28 +434,31 @@ func (s *Smart) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, 
 				finalErr = err
 			} else {
 				mode, _ := s.effectiveDistribution(metadata)
-				if mode == "sticky" {
-					s.store.StoreUnwrapResult(s.Name(), s.configName, metadata.SmartTarget, asnNumber, []C.Proxy{p})
+				target := metadata.GetSmartTarget()
+				if mode == "sticky" && s.store != nil && target != "" {
+					s.store.StoreUnwrapResult(s.Name(), s.configName, target, asnNumber, []C.Proxy{p})
 				}
 				return s.WrapConnWithMetric(c, p, metadata, connectTime), nil
 			}
 		}
 
-		if len(proxies) == 1 {
-			s.store.DeleteUnwrapResult(s.Name(), s.configName, metadata.SmartTarget, asnNumber)
+		if len(proxies) == 1 && s.store != nil {
+			if target := metadata.GetSmartTarget(); target != "" {
+				s.store.DeleteUnwrapResult(s.Name(), s.configName, target, asnNumber)
+			}
 		}
 
 		return nil, finalErr
 	}
 
-	proxies, asnNumber := s.selectProxies(metadata, s.GetProxies(true))
+	proxies, asnNumber := s.selectProxies(ctx, metadata, s.GetProxies(true))
 	return tryDial(proxies, asnNumber)
 }
 
 func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (pc C.PacketConn, err error) {
 	var finalErr error
 
-	proxies, asnNumber := s.selectProxies(metadata, s.GetProxies(true))
+	proxies, asnNumber := s.selectProxies(ctx, metadata, s.GetProxies(true))
 	limit := len(proxies)
 	if limit > maxSelected {
 		limit = maxSelected
@@ -467,7 +494,7 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 				}
 				finalErr = err
 				s.submitConnectionStats(connectionStatsJob{
-					metadata:    metadata,
+					meta:        metadata.SnapshotForStats(),
 					proxy:       proxy,
 					connectTime: connectTime,
 					err:         err,
@@ -476,14 +503,20 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 			}
 
 			mode, _ := s.effectiveDistribution(metadata)
-			if mode == "sticky" {
-				s.store.StoreUnwrapResult(s.Name(), s.configName, metadata.SmartTarget, asnNumber, []C.Proxy{proxy})
+			if mode == "sticky" && s.store != nil {
+				if target := metadata.GetSmartTarget(); target != "" {
+					s.store.StoreUnwrapResult(s.Name(), s.configName, target, asnNumber, []C.Proxy{proxy})
+				}
 			}
 			return s.WrapPacketConnWithMetric(pc, proxy, metadata, connectTime), nil
 		}
 
 		if singleProxyRetry {
-			s.store.DeleteUnwrapResult(s.Name(), s.configName, metadata.SmartTarget, asnNumber)
+			if s.store != nil {
+				if target := metadata.GetSmartTarget(); target != "" {
+					s.store.DeleteUnwrapResult(s.Name(), s.configName, target, asnNumber)
+				}
+			}
 			break
 		}
 	}
@@ -493,26 +526,26 @@ func (s *Smart) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 
 func (s *Smart) Unwrap(metadata *C.Metadata, touch bool) C.Proxy {
 	proxies := s.GetProxies(touch)
+	if len(proxies) == 0 {
+		return nil
+	}
 
 	if metadata == nil {
 		return proxies[0]
 	}
 
-	if s.selected != "" {
-		for _, p := range proxies {
-			if p.Name() == s.selected {
-				return p
-			}
-		}
+	if p := s.previewProxy(metadata, proxies); p != nil {
+		return p
 	}
-
-	proxies, _ = s.selectProxies(metadata, proxies)
-
 	return proxies[0]
 }
 
 func (s *Smart) IsL3Protocol(metadata *C.Metadata) bool {
-	return s.Unwrap(metadata, false).IsL3Protocol(metadata)
+	p := s.previewProxy(metadata, s.GetProxies(false))
+	if p == nil {
+		return false
+	}
+	return p.IsL3Protocol(metadata)
 }
 
 func (s *Smart) SupportUDP() bool {
@@ -580,17 +613,30 @@ func (s *Smart) Set(name string) error {
 }
 
 func (s *Smart) ForceSet(name string) {
+	s.selectedMu.Lock()
 	s.selected = name
+	s.selectedMu.Unlock()
+}
+
+func (s *Smart) getSelected() string {
+	s.selectedMu.RLock()
+	v := s.selected
+	s.selectedMu.RUnlock()
+	return v
 }
 
 func (s *Smart) Now() string {
-	if s.selected != "" {
+	if sel := s.getSelected(); sel != "" {
 		for _, p := range s.GetProxies(false) {
-			if p.Name() == s.selected {
+			if p.Name() == sel {
 				return p.Name()
 			}
 		}
-		s.selected = ""
+		s.selectedMu.Lock()
+		if s.selected == sel {
+			s.selected = ""
+		}
+		s.selectedMu.Unlock()
 	}
 
 	return "Smart - Select"
@@ -611,13 +657,17 @@ func (s *Smart) MarshalJSON() ([]byte, error) {
 		fmt.Fprintf(&policyPriorityBuf, "%s:%.2f", rule.pattern, rule.factor)
 	}
 
+	now := s.Now()
+	selected := s.getSelected()
+	distribution, candidateCount := s.effectiveDistribution(nil)
+
 	return json.Marshal(map[string]any{
 		"type":            s.Type().String(),
-		"now":             s.Now(),
+		"now":             now,
 		"all":             all,
 		"testUrl":         s.testUrl,
 		"expectedStatus":  s.expectedStatus,
-		"fixed":           s.selected,
+		"fixed":           selected,
 		"hidden":          s.Hidden(),
 		"icon":            s.Icon(),
 		"emptyFallback":   s.EmptyFallback().Name(),
@@ -626,8 +676,8 @@ func (s *Smart) MarshalJSON() ([]byte, error) {
 		"collectData":     s.collectData,
 		"sampleRate":      s.sampleRate,
 		"preferASN":       s.preferASN,
-		"distribution":    s.distribution,
-		"candidateCount":  s.candidateCount,
+		"distribution":    distribution,
+		"candidateCount":  candidateCount,
 	})
 }
 
@@ -640,8 +690,17 @@ func (s *Smart) Proxies() []C.Proxy {
 }
 
 func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool) []C.Proxy {
-	blockedNodes := s.store.GetBlockedNodes(s.Name(), s.configName)
-	wtFailNodes, _, _, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, wildcardTarget, s.maxFailedTimes)
+	return s.filterProxiesInternal(metadata, wildcardTarget, names, weights, all, minCount, isUDP, true)
+}
+
+func (s *Smart) filterProxiesInternal(metadata *C.Metadata, wildcardTarget string, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool, allowRandom bool) []C.Proxy {
+	var blockedNodes map[string]bool
+	var wtFailNodes map[string]bool
+	var wtBlocked bool
+	if s.store != nil {
+		blockedNodes = s.store.GetBlockedNodes(s.Name(), s.configName)
+		wtFailNodes, _, _, wtBlocked = s.store.GetHostStatus(s.Name(), s.configName, wildcardTarget, s.maxFailedTimes)
+	}
 
 	var proxyByName map[string]C.Proxy
 	if len(names) > 0 {
@@ -737,7 +796,7 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 
 	filteredAll = defaultSort(filteredAll)
 
-	if !hasPriority {
+	if allowRandom && !hasPriority {
 		if len(filteredAll) < len(all)/3 {
 			rand.Shuffle(len(filteredAll), func(i, j int) {
 				filteredAll[i], filteredAll[j] = filteredAll[j], filteredAll[i]
@@ -802,17 +861,23 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 
 func (s *Smart) effectiveDistribution(metadata *C.Metadata) (string, int) {
 	mode := s.distribution
+	if mode == "" {
+		mode = smart.SmartDistributionDefault
+	}
 	candidateCount := s.candidateCount
-	if candidateCount < 1 {
-		candidateCount = 3
+	if candidateCount < smart.SmartCandidateMin || candidateCount > smart.SmartCandidateMax {
+		candidateCount = smart.SmartCandidateDefault
 	}
 	if metadata != nil {
-		switch strings.ToLower(strings.TrimSpace(metadata.SmartDistribution)) {
-		case "sticky", "weighted-random", "weighted-round-robin":
-			mode = strings.ToLower(strings.TrimSpace(metadata.SmartDistribution))
+		if raw := metadata.GetSmartDistribution(); strings.TrimSpace(raw) != "" {
+			if normalized, err := smart.NormalizeSmartDistribution(raw); err == nil {
+				mode = normalized
+			}
 		}
-		if metadata.SmartCandidateCount > 0 {
-			candidateCount = metadata.SmartCandidateCount
+		if c := metadata.GetSmartCandidateCount(); c != 0 {
+			if v, err := smart.ValidateSmartCandidateCount(c); err == nil {
+				candidateCount = v
+			}
 		}
 	}
 	return mode, candidateCount
@@ -872,7 +937,7 @@ func (s *Smart) weightedRoundRobin(metadata *C.Metadata, result []C.Proxy, names
 
 	key := s.Name()
 	if metadata != nil {
-		key += "/" + metadata.SmartTarget
+		key += "/" + metadata.GetSmartTarget()
 	}
 
 	now := time.Now().Unix()
@@ -956,192 +1021,9 @@ func (s *Smart) evictRRStatesLocked(keepKey string, now int64) {
 }
 
 // 节点选择
-func (s *Smart) selectProxies(metadata *C.Metadata, proxies []C.Proxy) ([]C.Proxy, string) {
-	// 添加ASN信息
-	asnNumber := s.getASNCode(metadata)
-	wildcardTarget := smart.GetEffectiveTarget(metadata.Host, metadata.DstIP.String())
-	if metadata.SmartTarget == "" {
-		metadata.SmartTarget = wildcardTarget
-	}
-
-	if s.selected != "" {
-		for _, p := range proxies {
-			if p.Name() == s.selected {
-				return []C.Proxy{p}, asnNumber
-			}
-		}
-	}
-
-	mode, candidateCount := s.effectiveDistribution(metadata)
-	if candidateCount > maxSelected {
-		candidateCount = maxSelected
-	}
-
-	trySelector := func(isUDP bool) ([]string, []float64) {
-		// 检查匹配缓存
-		if mode == "sticky" {
-			if proxiesName := s.store.GetUnwrapResult(s.Name(), s.configName, metadata.SmartTarget, asnNumber); len(proxiesName) > 0 {
-				return proxiesName, nil
-			}
-		}
-
-		// 检查预解析缓存
-		if proxiesName, weights := s.store.GetPrefetchResult(s.Name(), s.configName, metadata.SmartTarget, asnNumber, isUDP); len(proxiesName) > 0 {
-			return proxiesName, weights
-		}
-
-		// 实时计算最佳节点
-		if proxiesName, weights, err := s.store.GetBestProxyForTarget(s.Name(), s.configName, metadata.SmartTarget, asnNumber, isUDP); err == nil && len(proxiesName) > 0 {
-			return proxiesName, weights
-		}
-
-		return nil, nil
-	}
-
-	isUDP := metadata.NetWork == C.UDP
-	resultNames, resultWeights := trySelector(isUDP)
-
-	minCount := maxSelected
-	if mode != "sticky" && candidateCount > 0 {
-		minCount = candidateCount
-	}
-	result := s.filterProxies(metadata, wildcardTarget, resultNames, resultWeights, proxies, minCount, isUDP)
-
-	if mode != "sticky" && len(result) > 0 {
-		var selected C.Proxy
-		if mode == "weighted-round-robin" {
-			selected = s.weightedRoundRobin(metadata, result, resultNames, resultWeights)
-		} else {
-			selected = s.weightedRandom(result, resultNames, resultWeights)
-		}
-		if selected != nil {
-			result = []C.Proxy{selected}
-		}
-	}
-
-	return result, asnNumber
-}
-
-func (s *Smart) InitSmart() {
-	s.store = cachefile.GetSmartStore()
-
-	s.ctx, s.cancel = context.WithCancel(context.Background())
-	startStatsWorkers()
-
-	// Global tasks run for the lifetime of the process so that reloading the
-	// configuration (which closes and recreates Smart groups) does not stop
-	// cache maintenance and queue flushing.
-	globalTasksOnce.Do(func() {
-		go s.runGlobalTimedTask(5*time.Second, cacheParamAdjustInterval, s.store.AdjustCacheParameters)
-		go s.runGlobalTimedTask(5*time.Minute, flushQueueInterval, func() {
-			s.store.FlushQueue(true)
-		})
-	})
-
-	// try load ASN database
-	if s.preferASN {
-		if err := geodata.InitASN(); err != nil {
-			log.Warnln("[Smart] Failed to load ASN database: %v", err)
-		}
-	}
-
-	s.startTimedTask(5*time.Minute, checkInterval, "Global orphaned groups Clean up", s.cleanupOrphanedGroups, true)
-	s.startTimedTask(10*time.Minute, cleanupInterval, "Group orphaned nodes clean up", s.cleanupOrphanedNodeCache, true)
-	s.startTimedTask(5*time.Minute, prefetchInterval, "Group targets prefetch", s.runPrefetch, false)
-	s.startTimedTask(5*time.Minute, checkInterval, "Group nodes stable check", s.checkNodesStable, false)
-	s.startTimedTask(5*time.Minute, rankingInterval, "Group nodes Ranking", s.updateNodeRanking, false)
-	s.startTimedTask(5*time.Minute, recoveryCheckInterval, "Group nodes recovery check", s.checkBlockedNodes, false)
-	s.startTimedTask(15*time.Minute, hostStatusCheckInterval, "Group host status check", s.checkHostStatus, false)
-	s.startTimedTask(10*time.Minute, cleanupInterval, "Group old records clean up", func() {
-		s.store.CleanupOldRecords(s.Name(), s.configName)
-	}, false)
-
-	if s.useLightGBM {
-		s.weightModel = lightgbm.GetModel()
-	}
-}
-
 // runGlobalTimedTask runs a process-lifetime periodic task. It is not bound to
 // any Smart instance context so it survives configuration reloads.
-func (s *Smart) runGlobalTimedTask(initialDelay, interval time.Duration, task func()) {
-	waitTicker := time.NewTicker(100 * time.Millisecond)
-	for tunnel.Status() != tunnel.Running {
-		<-waitTicker.C
-	}
-	waitTicker.Stop()
-
-	intervalJitter := time.Duration(rand.Float64() * 30.0 * float64(time.Second))
-	time.Sleep(initialDelay + intervalJitter)
-
-	if tunnel.Status() == tunnel.Running {
-		task()
-	}
-
-	ticker := time.NewTicker(interval + intervalJitter)
-	defer ticker.Stop()
-	for range ticker.C {
-		if tunnel.Status() == tunnel.Running {
-			task()
-		}
-	}
-}
-
 // task run after tunnel.Running
-func (s *Smart) startTimedTask(initialDelay, interval time.Duration, taskName string, task func(), runOnce bool) {
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-
-		waitTicker := time.NewTicker(100 * time.Millisecond)
-		for tunnel.Status() != tunnel.Running {
-			select {
-			case <-waitTicker.C:
-			case <-s.ctx.Done():
-				waitTicker.Stop()
-				return
-			}
-		}
-		waitTicker.Stop()
-
-		jitterRange := 30.0
-		intervalJitter := time.Duration(rand.Float64() * jitterRange * float64(time.Second))
-
-		adjustedInitialDelay := initialDelay + intervalJitter
-		adjustedInterval := interval + intervalJitter
-
-		select {
-		case <-time.After(adjustedInitialDelay):
-		case <-s.ctx.Done():
-			return
-		}
-
-		if tunnel.Status() == tunnel.Running {
-			task()
-		}
-
-		if runOnce {
-			log.Debugln("[Smart] Task [%s] completed", taskName)
-			return
-		} else {
-			log.Debugln("[Smart] Task [%s] for group [%s] started, interval: %s", taskName, s.Name(), adjustedInterval.Round(time.Second).String())
-		}
-
-		ticker := time.NewTicker(adjustedInterval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ticker.C:
-				if tunnel.Status() == tunnel.Running {
-					task()
-				}
-			case <-s.ctx.Done():
-				return
-			}
-		}
-	}()
-}
-
 func (s *Smart) runPrefetch() {
 	proxies := s.GetProxies(true)
 	proxyMap := make(map[string]bool, len(proxies))
@@ -1288,7 +1170,10 @@ func (s *Smart) cleanupOrphanedNodeCache() {
 
 // 获取历史 connectTime
 func (s *Smart) getHistoryConnectStats(metadata *C.Metadata, proxy C.Proxy) int64 {
-	target := metadata.SmartTarget
+	target := metadata.GetSmartTarget()
+	if target == "" || s.store == nil {
+		return 0
+	}
 	proxyName := proxy.Name()
 	cacheKey := smart.FormatDBKey(smart.KeyTypeStats, s.configName, s.Name(), target, proxyName)
 	atomicRecord := s.store.GetOrCreateAtomicRecord(cacheKey, s.Name(), s.configName, target, proxyName)
@@ -1601,6 +1486,9 @@ func formatTimeUnit(val float64) string {
 func (s *Smart) logConnectionStats(err error, record *smart.StatsRecord, metadata *C.Metadata, baseWeight, priorityFactor float64,
 	addressDisplay, proxyName string, connectTime int64, latency int64, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate float64,
 	connectionDuration int64, asnInfo string, ModelPredicted bool, lossRate, cumulLossRate float64) {
+	if log.Level() > log.DEBUG {
+		return
+	}
 
 	var tcpAsnWeight, udpAsnWeight float64
 
@@ -1691,13 +1579,60 @@ func updateEMAFloat(oldValue, newValue float64) float64 {
 	return newValue
 }
 
-func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
-	connectTime, latency, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate,
-	connectionDuration int64, tcpStats *tcpstats.Stats, err error) {
+func (s *Smart) processConnectionStatsJob(job connectionStatsJob) {
+	defer s.statsWG.Done()
+	s.statsMu.Lock()
+	state := s.statsState
+	s.statsMu.Unlock()
+	if state == statsStateClosed {
+		s.statsClosedDropped.Add(1)
+		return
+	}
+	if s.statsJobHook != nil {
+		s.statsJobHook()
+	}
+	s.statsMu.Lock()
+	state = s.statsState
+	s.statsMu.Unlock()
+	if state == statsStateClosed {
+		s.statsClosedDropped.Add(1)
+		return
+	}
+	s.recordConnectionStats(job)
+}
 
+func (s *Smart) warnModelFallback() {
+	now := time.Now()
+	s.fallbackWarnMu.Lock()
+	if s.fallbackWarnLast.IsZero() || now.Sub(s.fallbackWarnLast) >= 5*time.Minute {
+		s.fallbackWarnLast = now
+		s.fallbackWarnMu.Unlock()
+		log.Warnln("[Smart] LightGBM enabled but model is unavailable for group [%s], using traditional weight algorithm", s.Name())
+		return
+	}
+	s.fallbackWarnMu.Unlock()
+}
+
+func (s *Smart) recordConnectionStats(job connectionStatsJob) {
+	proxy := job.proxy
+	if proxy == nil || s.store == nil {
+		return
+	}
 	if proxy.Type() == C.Compatible || proxy.Type() == C.Reject || proxy.Type() == C.Pass || proxy.Type() == C.RejectDrop {
 		return
 	}
+
+	meta := job.meta
+	metadata := meta.ToMetadata()
+	connectTime := job.connectTime
+	latency := job.latency
+	uploadTotal := job.uploadTotal
+	downloadTotal := job.downloadTotal
+	maxUploadRate := job.maxUploadRate
+	maxDownloadRate := job.maxDownloadRate
+	connectionDuration := job.connectionDuration
+	tcpStats := job.tcpStats
+	err := job.err
 
 	var lossRate float64
 	var cumulLossRate float64
@@ -1705,13 +1640,16 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	var ModelPredicted bool
 
 	proxyName := proxy.Name()
-	isUDP := metadata.NetWork == C.UDP
-	networkStr := metadata.NetWork.String()
+	isUDP := meta.NetWork == C.UDP
+	networkStr := meta.NetWork.String()
 
-	target := metadata.SmartTarget
-	wildcardTarget := smart.GetEffectiveTarget(metadata.Host, metadata.DstIP.String())
+	target := meta.SmartTarget
+	wildcardTarget := smart.GetEffectiveTarget(meta.OriginalHost, meta.DstIP.String())
 	cacheKey := smart.FormatDBKey(smart.KeyTypeStats, s.configName, s.Name(), target, proxyName)
-	asnInfo := s.getASNCode(metadata)
+	asnInfo := pureASNCode(meta.DstIPASN)
+	if meta.UUID != "" && meta.DstIPASN != "" {
+		statistic.DefaultManager.IndexSmartASN(meta.UUID, meta.DstIPASN)
+	}
 	priorityFactor := s.getPriorityFactor(proxyName)
 
 	asnDisplay := "unknown"
@@ -1719,10 +1657,10 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 		asnDisplay = asnInfo
 	}
 	var addressDisplay string
-	if metadata.Host != "" {
-		addressDisplay = fmt.Sprintf("Host: [%s] - Target: [%s] - ASN: [%s]", metadata.Host, target, asnDisplay)
+	if meta.OriginalHost != "" {
+		addressDisplay = fmt.Sprintf("Host: [%s] - Target: [%s] - ASN: [%s]", meta.OriginalHost, target, asnDisplay)
 	} else {
-		addressDisplay = fmt.Sprintf("IP: [%s] - Target: [%s] - ASN: [%s]", metadata.DstIP.String(), target, asnDisplay)
+		addressDisplay = fmt.Sprintf("IP: [%s] - Target: [%s] - ASN: [%s]", meta.DstIP.String(), target, asnDisplay)
 	}
 
 	weightType := smart.WeightTypeTCP
@@ -1809,28 +1747,29 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	)
 	input.ConnectionFailed = err != nil
 
-	if s.useLightGBM && s.weightModel != nil {
-		calculatedWeight, ModelPredicted = s.weightModel.PredictWeight(input, priorityFactor)
+	if s.useLightGBM {
+		if model := lightgbm.CurrentModel(); model != nil {
+			calculatedWeight, ModelPredicted = model.PredictWeight(input, priorityFactor)
+		} else {
+			s.warnModelFallback()
+			calculatedWeight, ModelPredicted = smart.CalculateWeight(input, priorityFactor)
+		}
 	} else {
 		calculatedWeight, ModelPredicted = smart.CalculateWeight(input, priorityFactor)
 	}
 
-	// 额外检查和权重调整
-	// 不再进行强制权重调整，仅在异常时对特定域名屏蔽节点，防止优秀节点被整个 target 完全屏蔽
 	adjWeight, isDegraded, checked, blockCode := s.checkNodeQuality(
 		err, metadata, proxy, wildcardTarget,
 		addressDisplay, proxyName, input.Success+input.Failure, calculatedWeight, oldWeight,
 		connectionDuration, uploadTotalMB, downloadTotalMB,
 		networkStr, asnInfo, isUDP)
 
-	// 针对具体 域名/IP 屏蔽节点
 	failedBlock := s.store.UpdateHostStatus(s.Name(), s.configName, wildcardTarget, metadata, proxyName, s.maxFailedTimes, isDegraded, checked, blockCode)
 
 	if isDegraded || failedBlock {
 		s.findSameConnection(metadata, proxyName, target, asnInfo)
 	}
 
-	// 平均权重(适应 target 调整为 rule based 和 asn based 的情况)
 	newWeight := updateEMAFloat(oldWeight, adjWeight)
 	atomicRecord.Set("lastUsed", time.Now().Unix())
 	atomicRecord.SetWeight(weightType, newWeight, isUDP)
@@ -1840,7 +1779,6 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	if s.collectData {
 		collectedWeight := adjWeight / priorityFactor
 		if isDegraded || failedBlock {
-			// 对于异常连接强制调整，便于模型训练时进行识别
 			if collectedWeight >= smart.AllowedWeight {
 				collectedWeight = collectedWeight * 0.1
 			} else {
@@ -1852,13 +1790,15 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 		s.collectConnectionData(input, metadata, collectedWeight, proxyName, ModelPredicted)
 	}
 
-	s.logConnectionStats(err, statsSnapshot, metadata, calculatedWeight/priorityFactor, priorityFactor, addressDisplay, proxyName,
-		connectTime, latency, uploadTotalMB, downloadTotalMB, maxUploadRateKB, maxDownloadRateKB, connectionDuration, asnInfo, ModelPredicted, lossRate, cumulLossRate)
+	if log.Level() <= log.DEBUG {
+		s.logConnectionStats(err, statsSnapshot, metadata, calculatedWeight/priorityFactor, priorityFactor, addressDisplay, proxyName,
+			connectTime, latency, uploadTotalMB, downloadTotalMB, maxUploadRateKB, maxDownloadRateKB, connectionDuration, asnInfo, ModelPredicted, lossRate, cumulLossRate)
+	}
 }
 
 func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, firstReadLatency *atomic.Int64, firstReadErr *atomic.TypedValue[error], firstWriteErr *atomic.TypedValue[error]) C.Conn {
 	return callback.NewCloseCallbackConn(c, func() {
-		tracker := statistic.DefaultManager.Get(metadata.UUID)
+		tracker := statistic.DefaultManager.Get(metadata.GetUUID())
 		if tracker != nil {
 			info := tracker.Info()
 			uploadTotal := info.UploadTotal.Load()
@@ -1888,7 +1828,7 @@ func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata
 			}
 
 			s.submitConnectionStats(connectionStatsJob{
-				metadata:           metadata,
+				meta:               metadata.SnapshotForStats(),
 				proxy:              proxy,
 				connectTime:        connectTime,
 				latency:            latency,
@@ -1907,7 +1847,7 @@ func (s *Smart) registerClosureMetricsCallback(c C.Conn, proxy C.Proxy, metadata
 
 func (s *Smart) registerPacketClosureMetricsCallback(pc C.PacketConn, proxy C.Proxy, metadata *C.Metadata, connectTime int64, udpLatency *atomic.Int64) C.PacketConn {
 	return callback.NewCloseCallbackPacketConn(pc, func() {
-		tracker := statistic.DefaultManager.Get(metadata.UUID)
+		tracker := statistic.DefaultManager.Get(metadata.GetUUID())
 		if tracker != nil {
 			info := tracker.Info()
 			uploadTotal := info.UploadTotal.Load()
@@ -1917,7 +1857,7 @@ func (s *Smart) registerPacketClosureMetricsCallback(pc C.PacketConn, proxy C.Pr
 			maxDownloadRate := info.MaxDownloadRate.Load()
 
 			s.submitConnectionStats(connectionStatsJob{
-				metadata:           metadata,
+				meta:               metadata.SnapshotForStats(),
 				proxy:              proxy,
 				connectTime:        connectTime,
 				latency:            udpLatency.Load(),
@@ -1939,18 +1879,15 @@ func (s *Smart) checkNodeQuality(
 	connectionDuration int64, uploadTotal, downloadTotal float64,
 	networkType string, asnInfo string, isUDP bool) (float64, bool, bool, int64) {
 
-	if s.selected != "" {
+	if s.getSelected() != "" {
 		return newWeight, false, false, 0
 	}
 
-	now := time.Now().Unix()
-
-	// 用户手动/智能屏蔽
 	smartBlock := metadata.GetSmartBlock()
 	degraded := smartBlock == "degraded"
-	if metadata.UUID != "" {
-		if _, ok := s.degradedConns.Load(metadata.UUID); ok {
-			s.degradedConns.Delete(metadata.UUID)
+	if uuid := metadata.GetUUID(); uuid != "" {
+		if _, ok := s.degradedConns.Load(uuid); ok {
+			s.degradedConns.Delete(uuid)
 			degraded = true
 		}
 	}
@@ -1958,12 +1895,14 @@ func (s *Smart) checkNodeQuality(
 		return oldWeight, false, false, 0
 	}
 	if smartBlock == "blocked" {
-		log.Debugln("[Smart] Connection Group: [%s] - Node: [%s] - Network: [%s] - Address: [%s] detected manual block...",
-			s.Name(), proxyName, networkType, addressDisplay)
+		if log.Level() <= log.DEBUG {
+			log.Debugln("[Smart] Connection Group: [%s] - Node: [%s] - Network: [%s] - Address: [%s] detected manual block...",
+				s.Name(), proxyName, networkType, addressDisplay)
+		}
 		return newWeight, true, true, 1
 	}
 
-	_, wtLastCheck, wtLastFailure, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, wildcardTarget, s.maxFailedTimes)
+	_, _, _, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, wildcardTarget, s.maxFailedTimes)
 
 	if wtBlocked {
 		return newWeight, false, false, 0
@@ -1983,32 +1922,19 @@ func (s *Smart) checkNodeQuality(
 		return newWeight, true, true, 5
 	}
 
-	// 零流量连接
+	// zero-traffic connection
 	if connectionDuration > 100 && downloadTotal == 0 && uploadTotal == 0 && metadata.DstPort == 443 && !isUDP {
-		log.Debugln("[Smart] Connection Group: [%s] - Node: [%s] - Network: [%s] - Address: [%s] detected zero-traffic...",
-			s.Name(), proxyName, networkType, addressDisplay)
+		if log.Level() <= log.DEBUG {
+			log.Debugln("[Smart] Connection Group: [%s] - Node: [%s] - Network: [%s] - Address: [%s] detected zero-traffic...",
+				s.Name(), proxyName, networkType, addressDisplay)
+		}
 		return newWeight, true, true, 4
 	}
 
-	// 异常状态码检测
+	// Low-traffic connection: schedule an asynchronous, cooldown-limited probe.
 	if downloadTotal < 0.03 && metadata.Host != "" && metadata.DstPort == 443 && !isUDP {
-		var failure bool
-		var checked bool
-		if now-wtLastCheck > 300 || now-wtLastFailure < 300 {
-			checked = true
-			status, ok, err := s.StatusTest(proxy, metadata.Host)
-			if err == nil {
-				failure = !ok
-				if failure {
-					log.Debugln("[Smart] Connection Group: [%s] - Node: [%s] - Network: [%s] - Address: [%s] detected abnormal response [%d]...",
-						s.Name(), proxyName, networkType, addressDisplay, status)
-				}
-			}
-		}
-		if failure {
-			return newWeight, true, checked, 2
-		}
-		return newWeight, false, checked, 0
+		s.scheduleQualityProbe(wildcardTarget, proxyName, proxy, metadata.Host, asnInfo)
+		return newWeight, false, false, 0
 	}
 
 	return newWeight, false, false, 0
@@ -2016,13 +1942,15 @@ func (s *Smart) checkNodeQuality(
 
 func (s *Smart) findSameConnection(metadata *C.Metadata, proxyName, target, asnInfo string) {
 	allIDs := statistic.DefaultManager.GetSmartTargetIDs(target, asnInfo)
+	selfID := ""
+	if metadata != nil {
+		selfID = metadata.GetUUID()
+	}
 
 	for id := range allIDs {
 		if tracker := statistic.DefaultManager.Get(id); tracker != nil {
-			if id != metadata.UUID && lo.Contains(tracker.Chains(), s.Name()) {
+			if id != selfID && lo.Contains(tracker.Chains(), s.Name()) {
 				if lo.Contains(tracker.Chains(), proxyName) {
-					// Avoid mutating the tracker metadata concurrently; mark the
-					// connection as degraded in a thread-safe map instead.
 					s.degradedConns.Store(id, true)
 				}
 				_ = tracker.Close()
@@ -2030,8 +1958,9 @@ func (s *Smart) findSameConnection(metadata *C.Metadata, proxyName, target, asnI
 		}
 	}
 
-	s.store.DeleteUnwrapResult(s.Name(), s.configName, target, asnInfo)
-
+	if s.store != nil {
+		s.store.DeleteUnwrapResult(s.Name(), s.configName, target, asnInfo)
+	}
 }
 
 func (s *Smart) checkHostStatus() {
@@ -2063,11 +1992,26 @@ func (s *Smart) checkHostStatus() {
 	}
 }
 
+func (s *Smart) runStatusTest(ctx context.Context, proxy C.Proxy, host string) (uint16, bool, error) {
+	if s.statusTestFunc != nil {
+		return s.statusTestFunc(ctx, proxy, host)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, C.DefaultTCPTimeout)
+		defer cancel()
+	}
+	url := "https://" + host + "/?z=" + strconv.FormatInt(rand.Int63(), 10)
+	return proxy.StatusTest(ctx, url)
+}
+
 func (s *Smart) StatusTest(proxy C.Proxy, host string) (uint16, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)
 	defer cancel()
-	url := "https://" + host + "/?z=" + strconv.FormatInt(rand.Int63(), 10)
-	return proxy.StatusTest(ctx, url)
+	return s.runStatusTest(ctx, proxy, host)
 }
 
 func (s *Smart) getPriorityFactor(proxyName string) float64 {
@@ -2164,31 +2108,53 @@ func applyPolicyPriority(s *Smart, policyPriority string) {
 	}
 }
 
-func (s *Smart) getASNCode(metadata *C.Metadata) string {
-	if metadata.DstIPASN == "unknown" {
+func pureASNCode(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "unknown" {
+		return ""
+	}
+	if idx := strings.IndexByte(raw, ' '); idx >= 0 {
+		raw = raw[:idx]
+	}
+	return strings.TrimSpace(raw)
+}
+
+func (s *Smart) getASNCode(ctx context.Context, metadata *C.Metadata) string {
+	if metadata == nil {
+		return ""
+	}
+	raw := metadata.GetDstIPASN()
+	if raw == "unknown" {
 		return ""
 	}
 
-	if metadata.DstIPASN == "" {
+	if raw == "" {
 		if !s.preferASN {
 			return ""
 		}
 		var ip netip.Addr
-		if metadata.Host != "" && !metadata.Resolved() {
-			ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
+		host := metadata.OriginalHost()
+		if host == "" {
+			host = metadata.Host
+		}
+		if host != "" && !metadata.Resolved() {
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			resolveCtx, cancel := context.WithTimeout(ctx, resolver.DefaultDNSTimeout)
 			defer cancel()
 			var err error
-			ip, err = resolver.ResolveIP(ctx, metadata.Host)
+			ip, err = resolver.ResolveIP(resolveCtx, host)
 			if err != nil {
-				log.Debugln("[DNS] resolve %s error: %s", metadata.Host, err.Error())
-				metadata.DstIPASN = "unknown"
-				return ""
-			} else {
-				log.Debugln("[DNS] %s --> %s", metadata.Host, ip.String())
-				if !ip.IsValid() {
-					metadata.DstIPASN = "unknown"
-					return ""
+				if log.Level() <= log.DEBUG {
+					log.Debugln("[DNS] resolve %s error: %s", host, err.Error())
 				}
+				metadata.SetDstIPASN("unknown")
+				return ""
+			}
+			if !ip.IsValid() {
+				metadata.SetDstIPASN("unknown")
+				return ""
 			}
 		} else {
 			ip = metadata.DstIP
@@ -2196,36 +2162,19 @@ func (s *Smart) getASNCode(metadata *C.Metadata) string {
 
 		asn, aso := mmdb.ASNInstance().LookupASN(ip.AsSlice())
 		if asn == "" {
-			metadata.DstIPASN = "unknown"
-		} else {
-			metadata.DstIPASN = asn + " " + aso
+			metadata.SetDstIPASN("unknown")
+			return ""
+		}
+		metadata.SetDstIPASN(asn + " " + aso)
+		if metadata.GetUUID() != "" {
+			statistic.DefaultManager.IndexSmartASN(metadata.GetUUID(), asn)
 		}
 		return asn
 	}
 
-	if idx := strings.IndexByte(metadata.DstIPASN, ' '); idx >= 0 {
-		return metadata.DstIPASN[:idx]
+	asn := pureASNCode(raw)
+	if asn != "" && metadata.GetUUID() != "" {
+		statistic.DefaultManager.IndexSmartASN(metadata.GetUUID(), raw)
 	}
-	return metadata.DstIPASN
-}
-
-func (s *Smart) Close() error {
-	if s.cancel != nil {
-		s.cancel()
-	}
-
-	s.statsMutex.Lock()
-	s.statsClosed = true
-	s.statsMutex.Unlock()
-
-	s.wg.Wait()
-	s.statsWG.Wait()
-
-	if s.store != nil {
-		s.store.FlushQueue(true)
-	}
-
-	s.degradedConns.Clear()
-
-	return nil
+	return asn
 }

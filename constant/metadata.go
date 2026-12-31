@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
-	"sync"
 	"sync/atomic"
 )
 
@@ -221,38 +220,31 @@ type Metadata struct {
 	RawDstAddr net.Addr `json:"-"`
 	// Only domain rule
 	SniffHost string `json:"sniffHost"`
+
+	// smart holds the connection-level Smart state shared by Pure() copies.
+	smart *metadataSmartState
 }
 
-var smartBlockMutex sync.RWMutex
-
-// GetSmartBlock returns SmartBlock in a concurrency-safe way.
-func (m *Metadata) GetSmartBlock() string {
-	if m == nil {
-		return ""
-	}
-	smartBlockMutex.RLock()
-	defer smartBlockMutex.RUnlock()
-	return m.SmartBlock
-}
-
-// SetSmartBlock updates SmartBlock in a concurrency-safe way. SmartBlock may be
-// modified from API handlers while connection snapshots are being serialized.
-func (m *Metadata) SetSmartBlock(value string) {
-	if m == nil {
-		return
-	}
-	smartBlockMutex.Lock()
-	m.SmartBlock = value
-	smartBlockMutex.Unlock()
-}
-
-// MarshalJSON serializes Metadata while holding the SmartBlock lock so a
-// concurrent SetSmartBlock call cannot race with connection snapshots.
+// MarshalJSON serializes Metadata using a consistent snapshot of the Smart
+// shared state so concurrent SetSmartBlock/API updates cannot race with
+// connection snapshots.
 func (m *Metadata) MarshalJSON() ([]byte, error) {
 	type metadataAlias Metadata
-	smartBlockMutex.RLock()
-	defer smartBlockMutex.RUnlock()
-	return json.Marshal((*metadataAlias)(m))
+	if m == nil {
+		return json.Marshal((*metadataAlias)(nil))
+	}
+	s := m.smartState()
+	s.mu.RLock()
+	cp := *m
+	cp.UUID = s.uuid
+	cp.DstIPASN = s.dstIPASN
+	cp.SmartBlock = s.smartBlock
+	cp.SmartTarget = s.smartTarget
+	cp.SmartDistribution = s.smartDistribution
+	cp.SmartCandidateCount = s.smartCandidateCount
+	s.mu.RUnlock()
+	cp.smart = nil
+	return json.Marshal((*metadataAlias)(&cp))
 }
 
 func (m *Metadata) RemoteAddress() string {
@@ -327,16 +319,26 @@ func (m *Metadata) RuleHost() string {
 // when dialing proxy connection in DNSMapping mode.
 func (m *Metadata) Pure() *Metadata {
 	if (m.DNSMode == DNSMapping || m.DNSMode == DNSHosts) && m.DstIP.IsValid() {
+		s := m.smartState()
+		if m.Host != "" {
+			s.mu.Lock()
+			if s.originalHost == "" {
+				s.originalHost = m.Host
+			}
+			s.mu.Unlock()
+		}
 		copyM := *m
 		copyM.Host = ""
 		return &copyM
 	}
 
+	_ = m.smartState()
 	return m
 }
 
 func (m *Metadata) Clone() *Metadata {
 	copyM := *m
+	copyM.smart = m.smartState().clone()
 	return &copyM
 }
 
@@ -428,6 +430,8 @@ func (m *Metadata) SetRemoteAddress(rawAddress string) error {
 func (m *Metadata) SwapSrcDst() {
 	m.SrcIP, m.DstIP = m.DstIP, m.SrcIP
 	m.SrcPort, m.DstPort = m.DstPort, m.SrcPort
-	m.SrcIPASN, m.DstIPASN = m.DstIPASN, m.SrcIPASN
+	srcASN, dstASN := m.SrcIPASN, m.GetDstIPASN()
+	m.SrcIPASN = dstASN
+	m.SetDstIPASN(srcASN)
 	m.SrcGeoIP, m.DstGeoIP = m.DstGeoIP, m.SrcGeoIP
 }

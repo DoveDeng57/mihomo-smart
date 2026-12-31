@@ -40,6 +40,13 @@ Recommended UI values:
 - Candidate count maximum: `10`
 - Candidate count default: `3`
 
+### Strict Validation Semantics
+
+- Candidate count must be an integer in the range `1`–`10`.
+- Explicit invalid values (`0`, negative, greater than `10`, non-integer or non-numeric) in the global configuration, a Smart group or a rule parameter are rejected during parsing with an error. Values are never silently truncated or replaced by the default.
+- Missing fields keep the existing default/inheritance behavior: the global default is `sticky` and `3`; a Smart group inherits global values only when its own field is absent.
+- The `distribution` / `candidateCount` values returned by the API and the values used for actual selection are the effective validated values.
+
 ## New Smart Proxy Group Configuration
 
 ```yaml
@@ -106,7 +113,7 @@ Supported parameters:
 smart-distribution=sticky
 smart-distribution=weighted-random
 smart-distribution=weighted-round-robin
-smart-candidate-count=<positive integer>
+smart-candidate-count=<integer 1-10>
 ```
 
 Only apply these controls for rules whose target is a Smart proxy group.
@@ -142,11 +149,7 @@ const distribution = config["smart-distribution"] ?? "sticky"
 const candidateCount = config["smart-candidate-count"] ?? 3
 ```
 
-Current limitation:
-
-`PATCH /configs` may not accept the new fields yet. For the first UI integration, use the existing configuration reload/save mechanism, such as `PUT /configs`, to change these values.
-
-After core support is added, `PATCH /configs` may accept:
+`PATCH /configs` accepts the same Smart global fields:
 
 ```json
 {
@@ -154,6 +157,18 @@ After core support is added, `PATCH /configs` may accept:
   "smart-candidate-count": 3
 }
 ```
+
+PATCH validation uses the same strict semantics as configuration parsing:
+`smart-candidate-count` must be an integer in `1`–`10` and
+`smart-distribution` must be one of the supported modes. Invalid values return
+`400 Bad Request` without modifying the configuration. Omitted fields keep
+their current values.
+
+The updated global defaults apply to Smart groups created by subsequent
+configuration reloads when the configuration file omits the global Smart
+fields. Explicit Smart fields in the configuration file take precedence on
+reload, and already running Smart groups keep their validated values until the
+configuration is reloaded.
 
 ## Existing Proxy Update Interface
 
@@ -206,6 +221,11 @@ Existing connection APIs remain unchanged:
 - `GET /connections`
 - `DELETE /connections/{id}`
 - `DELETE /connections/smart/{id}`
+
+The WebSocket endpoint `GET /connections` accepts an optional `interval` query
+parameter in milliseconds (default `1000`). Values that are non-positive,
+non-numeric or overflow the timer range return `400 Bad Request` instead of
+causing a panic. Non-WebSocket requests ignore the parameter.
 
 ## Required UI Screens
 

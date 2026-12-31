@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	SM "github.com/metacubex/mihomo/component/smart"
 	C "github.com/metacubex/mihomo/constant"
 	RC "github.com/metacubex/mihomo/rules/common"
 	"github.com/metacubex/mihomo/rules/logic"
@@ -121,8 +122,12 @@ func ParseRule(tp, payload, target string, params []string, subRules map[string]
 				}
 			case "smart-candidate-count":
 				count, err := strconv.Atoi(value)
-				if err != nil || count < 1 {
-					return nil, fmt.Errorf("invalid smart-candidate-count %q, must be a positive integer", value)
+				if err != nil {
+					return nil, fmt.Errorf("invalid smart-candidate-count %q, must be an integer between 1 and 10", value)
+				}
+				count, err = SM.ValidateSmartCandidateCount(count)
+				if err != nil {
+					return nil, err
 				}
 				smartRule.SetSmartCandidateCount(count)
 			}

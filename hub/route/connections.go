@@ -3,6 +3,8 @@ package route
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"math"
 	"strconv"
 	"time"
 
@@ -22,6 +24,28 @@ func connectionRouter() http.Handler {
 	return r
 }
 
+const (
+	defaultConnectionsIntervalMS int64 = 1000
+	maxConnectionsIntervalMS           = math.MaxInt64 / int64(time.Millisecond)
+)
+
+// parseConnectionsInterval parses the optional interval query parameter (in
+// milliseconds). An empty value defaults to 1000. Non-positive values,
+// non-integers and values that would overflow time.Duration are rejected.
+func parseConnectionsInterval(raw string) (int64, error) {
+	if raw == "" {
+		return defaultConnectionsIntervalMS, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	if v <= 0 || v > maxConnectionsIntervalMS {
+		return 0, fmt.Errorf("invalid interval: %q", raw)
+	}
+	return v, nil
+}
+
 func getConnections(w http.ResponseWriter, r *http.Request) {
 	if !(r.Header.Get("Upgrade") == "websocket") {
 		snapshot := statistic.DefaultManager.Snapshot()
@@ -29,22 +53,16 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	conn, _, err := wsUpgrade(r, w)
+	interval, err := parseConnectionsInterval(r.URL.Query().Get("interval"))
 	if err != nil {
+		render.Status(r, http.StatusBadRequest)
+		render.JSON(w, r, ErrBadRequest)
 		return
 	}
 
-	intervalStr := r.URL.Query().Get("interval")
-	interval := 1000
-	if intervalStr != "" {
-		t, err := strconv.Atoi(intervalStr)
-		if err != nil {
-			render.Status(r, http.StatusBadRequest)
-			render.JSON(w, r, ErrBadRequest)
-			return
-		}
-
-		interval = t
+	conn, _, err := wsUpgrade(r, w)
+	if err != nil {
+		return
 	}
 
 	buf := &bytes.Buffer{}
@@ -62,7 +80,7 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tick := time.NewTicker(time.Millisecond * time.Duration(interval))
+	tick := time.NewTicker(time.Duration(interval) * time.Millisecond)
 	defer tick.Stop()
 	for range tick.C {
 		if err := sendSnapshot(); err != nil {

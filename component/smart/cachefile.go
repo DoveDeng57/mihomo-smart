@@ -75,8 +75,14 @@ func (s *Store) FlushQueue(force bool) {
 	if len(ops) == 0 {
 		return
 	}
-	s.BatchSave(ops)
-	log.Debugln("[SmartStore] Queue datas saved, operations: [%d]", len(ops))
+	if err := s.BatchSave(ops); err != nil {
+		globalQueue.requeue(ops)
+		log.Warnln("[SmartStore] FlushQueue failed, %d operations requeued: %v", len(ops), err)
+		return
+	}
+	if log.Level() <= log.DEBUG {
+		log.Debugln("[SmartStore] Queue datas saved, operations: [%d]", len(ops))
+	}
 }
 
 func matchKeyPrefix(key, queryPrefix string, strict bool) bool {
@@ -89,22 +95,8 @@ func matchKeyPrefix(key, queryPrefix string, strict bool) bool {
 	return true
 }
 
-func mergeIntoByPrefix(from, into map[string][]byte, queryPrefix string, strict bool) int {
-	merged := 0
-	for k, v := range from {
-		if !matchKeyPrefix(k, queryPrefix, strict) {
-			continue
-		}
-		if _, exists := into[k]; exists {
-			continue
-		}
-		into[k] = v
-		merged++
-	}
-	return merged
-}
-
-// 根据路径获取缓存数据
+// GetSubBytesByPath returns the latest value of the entries under the given
+// DB key prefix, merging pending queue operations over the DB content.
 func (s *Store) GetSubBytesByPath(prefix string) (map[string][]byte, error) {
 	result := make(map[string][]byte)
 
@@ -112,29 +104,9 @@ func (s *Store) GetSubBytesByPath(prefix string) (map[string][]byte, error) {
 	if depth < 3 || !strings.HasPrefix(prefix, "smart/") {
 		return result, nil
 	}
-	rest := prefix[6:] // skip "smart/"
-	var keyType, config, group, seg4, seg5 string
-	keyType, rest, _ = strings.Cut(rest, "/")
-	config, rest, _ = strings.Cut(rest, "/")
-	if depth >= 4 {
-		group, rest, _ = strings.Cut(rest, "/")
-	}
-	if depth >= 5 {
-		seg4, rest, _ = strings.Cut(rest, "/")
-	}
-	if depth >= 6 {
-		seg5, _, _ = strings.Cut(rest, "/")
-	}
-	// The prefix is built with FormatDBKey, so segments are escaped.
-	config = UnescapeKeySegment(config)
-	group = UnescapeKeySegment(group)
-	seg4 = UnescapeKeySegment(seg4)
-	seg5 = UnescapeKeySegment(seg5)
+	rest := prefix[6:]
+	keyType, rest, _ := strings.Cut(rest, "/")
 
-	// Every segment boundary must match exactly to avoid sibling groups,
-	// configs or targets that share a name prefix leaking into each other.
-	strict := depth >= 4
-	// A single-key query only needs the latest queued value for that key.
 	singleKey := false
 	switch keyType {
 	case KeyTypeNode, KeyTypePrefetch, KeyTypeHostFailures:
@@ -145,141 +117,47 @@ func (s *Store) GetSubBytesByPath(prefix string) (map[string][]byte, error) {
 		singleKey = depth == 6
 	}
 
-	// 从队列获取结果
-	ops := getGlobalQueueSnapshot()
-	for _, op := range ops {
-		if op.Config != config {
-			continue
-		}
-		if depth >= 4 && op.Group != group {
-			continue
-		}
-
-		switch keyType {
-		case KeyTypeNode:
-			if op.Type == OpSaveNodeState && op.Node != "" {
-				if depth >= 5 && seg4 != op.Node {
-					continue
-				}
-				result[FormatDBKey(KeyTypeNode, op.Config, op.Group, op.Node)] = op.Data
-			}
-		case KeyTypeStats:
-			if op.Type == OpSaveStats && op.Target != "" && op.Node != "" {
-				if depth >= 5 && seg4 != op.Target {
-					continue
-				}
-				if depth >= 6 && seg5 != op.Node {
-					continue
-				}
-				result[FormatDBKey(KeyTypeStats, op.Config, op.Group, op.Target, op.Node)] = op.Data
-			}
-		case KeyTypePrefetch:
-			if op.Type == OpSavePrefetch && op.Target != "" {
-				if depth >= 5 && seg4 != op.Target {
-					continue
-				}
-				result[FormatDBKey(KeyTypePrefetch, op.Config, op.Group, op.Target)] = op.Data
-			}
-		case KeyTypeRanking:
-			if op.Type == OpSaveRanking {
-				result[FormatDBKey(KeyTypeRanking, op.Config, op.Group)] = op.Data
-			}
-		case KeyTypeHostFailures:
-			if op.Type == OpSaveHostFailures && op.Target != "" {
-				if depth >= 5 && seg4 != op.Target {
-					continue
-				}
-				result[FormatDBKey(KeyTypeHostFailures, op.Config, op.Group, op.Target)] = op.Data
-			}
-		}
-	}
-
-	if singleKey && len(result) > 0 {
-		return result, nil
-	}
-
-	// Smart statistics, rankings and prefetch data are used for selection decisions.
-	// Do not use reservoir sampling here: a random subset can change node/target
-	// weights and make selection results unstable.
-	maxResults := -1
-
-	hasGroupLevel := false
-	var groupPrefix string
-
-	switch keyType {
-	case KeyTypeStats, KeyTypeNode, KeyTypePrefetch, KeyTypeHostFailures, KeyTypeRanking:
-		if depth >= 4 {
-			hasGroupLevel = true
-			groupPrefix = FormatDBKey(keyType, config, group)
-		}
-	}
-
-	if hasGroupLevel && maxResults != 0 {
-		if cachedGroup, ok := dbResultCache.Get(groupPrefix); ok {
-			merged := mergeIntoByPrefix(cachedGroup, result, prefix, strict)
-			if merged > 0 {
-				// Copy the cached map before updating it: the value stored in
-				// dbResultCache is shared with other concurrent readers.
-				updatedGroup := make(map[string][]byte, len(cachedGroup)+len(result))
-				for k, v := range cachedGroup {
-					updatedGroup[k] = v
-				}
-				mergeIntoByPrefix(result, updatedGroup, prefix, strict)
-				dbResultCache.Set(groupPrefix, updatedGroup)
-			}
-			if depth == 4 || merged > 0 {
-				return result, nil
-			}
-			if singleKey {
-				groupResult, err := s.DBViewPrefixScan(groupPrefix, maxResults, true)
-				if err == nil {
-					dbResultCache.Set(groupPrefix, groupResult)
-					merged = mergeIntoByPrefix(groupResult, result, prefix, strict)
-					if depth == 4 || merged > 0 {
-						return result, nil
-					}
-				}
-			}
-		} else {
-			groupResult, err := s.DBViewPrefixScan(groupPrefix, maxResults, true)
-			if err == nil {
-				dbResultCache.Set(groupPrefix, groupResult)
-				merged := mergeIntoByPrefix(groupResult, result, prefix, strict)
-				if depth == 4 || merged > 0 {
-					return result, nil
-				}
-			}
-		}
-		return result, nil
-	}
-
-	if cached, ok := dbResultCache.Get(prefix); ok && maxResults > 0 {
-		for k, v := range cached {
-			if _, exists := result[k]; !exists {
-				result[k] = v
-			}
-		}
-	} else {
-		dbResult, err := s.DBViewPrefixScan(prefix, maxResults, strict)
-		if err != nil {
+	if singleKey {
+		if op, ok := globalQueue.get(prefix); ok {
+			data := make([]byte, len(op.Data))
+			copy(data, op.Data)
+			result[prefix] = data
 			return result, nil
 		}
-		if maxResults > 0 && !hasGroupLevel {
-			if keyType != KeyTypeStats && keyType != KeyTypeHostFailures {
-				dbResultCache.Set(prefix, dbResult)
-			}
+		if data, err := s.DBViewGetItem(prefix); err == nil {
+			result[prefix] = data
 		}
-		for k, v := range dbResult {
-			if _, exists := result[k]; !exists {
-				result[k] = v
-			}
+		return result, nil
+	}
+
+	strict := depth >= 4
+
+	for _, op := range globalQueue.snapshot() {
+		key := formatOperationKey(&op)
+		if key == "" || !matchKeyPrefix(key, prefix, strict) {
+			continue
+		}
+		data := make([]byte, len(op.Data))
+		copy(data, op.Data)
+		result[key] = data
+	}
+
+	// Smart statistics, rankings and prefetch data are used for selection
+	// decisions, so the full deterministic result set is always scanned (no
+	// reservoir sampling).
+	dbResult, err := s.DBViewPrefixScan(prefix, -1, strict)
+	if err != nil {
+		return result, nil
+	}
+	for k, v := range dbResult {
+		if _, exists := result[k]; !exists {
+			result[k] = v
 		}
 	}
 
 	return result, nil
 }
 
-// 从数据库获取单个条目
 func (s *Store) DBViewGetItem(key string) ([]byte, error) {
 	if db == nil {
 		return nil, errors.New("DB Cache file load failed")
@@ -311,7 +189,7 @@ func (s *Store) DBBatchPutItem(key string, value []byte) error {
 	}
 	keyBytes := []byte(key)
 
-	return db.Batch(func(tx *bbolt.Tx) error {
+	err := db.Batch(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket(bucketSmartStats)
 		if bucket == nil {
 			var err error
@@ -322,6 +200,27 @@ func (s *Store) DBBatchPutItem(key string, value []byte) error {
 		}
 		return bucket.Put(keyBytes, value)
 	})
+	if err == nil {
+		invalidateIndexForKey(key)
+	}
+	return err
+}
+
+func parseKeyGroup(key string) (config, group string, hasGroup bool) {
+	parts := strings.Split(key, "/")
+	if len(parts) < 4 || parts[0] != "smart" {
+		return "", "", false
+	}
+	config = UnescapeKeySegment(parts[2])
+	group = UnescapeKeySegment(parts[3])
+	return config, group, group != ""
+}
+
+func invalidateIndexForKey(key string) {
+	config, group, hasGroup := parseKeyGroup(key)
+	if hasGroup {
+		groupIndex.invalidate(groupKey{config: config, group: group})
+	}
 }
 
 // 扫描前缀匹配的记录并随机返回结果
@@ -411,7 +310,7 @@ func (s *Store) DBBatchDeletePrefix(prefixes []string, strict bool) error {
 		return errors.New("DB Cache file load failed")
 	}
 
-	return db.Batch(func(tx *bbolt.Tx) error {
+	err := db.Batch(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket(bucketSmartStats)
 		if bucket == nil {
 			return nil
@@ -433,4 +332,14 @@ func (s *Store) DBBatchDeletePrefix(prefixes []string, strict bool) error {
 		}
 		return nil
 	})
+	if err == nil {
+		for _, prefix := range prefixes {
+			if config, group, hasGroup := parseKeyGroup(prefix); hasGroup {
+				groupIndex.invalidate(groupKey{config: config, group: group})
+			} else if len(strings.Split(prefix, "/")) >= 3 {
+				groupIndex.invalidateMatching("config", UnescapeKeySegment(strings.Split(prefix, "/")[2]), "")
+			}
+		}
+	}
+	return err
 }

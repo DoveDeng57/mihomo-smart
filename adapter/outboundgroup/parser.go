@@ -3,6 +3,8 @@ package outboundgroup
 import (
 	"errors"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/dlclark/regexp2"
@@ -10,6 +12,7 @@ import (
 	"github.com/metacubex/mihomo/adapter/provider"
 	"github.com/metacubex/mihomo/common/structure"
 	"github.com/metacubex/mihomo/common/utils"
+	"github.com/metacubex/mihomo/component/smart"
 	C "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
 	"github.com/metacubex/mihomo/log"
@@ -221,10 +224,65 @@ func ParseProxyGroup(config map[string]any, proxyMap map[string]C.Proxy, provide
 		if err != nil {
 			return nil, err
 		}
+		if raw, exists := config["distribution"]; exists {
+			if _, ok := raw.(string); !ok {
+				return nil, fmt.Errorf("%s: invalid smart-distribution %v, must be sticky, weighted-random or weighted-round-robin", groupName, raw)
+			}
+		}
+		if raw, exists := config["candidate-count"]; exists {
+			count, err := parseSmartCandidateCountValue(raw)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", groupName, err)
+			}
+			opt.CandidateCount = count
+			opt.CandidateCountSet = true
+		} else {
+			opt.CandidateCountSet = false
+		}
 		return NewSmart(groupOption, opt, emptyFallback, providers)
 	default:
 		return nil, fmt.Errorf("%w: %s", errType, groupOption.Type)
 	}
+}
+
+func parseSmartCandidateCountValue(raw any) (int, error) {
+	var count int
+	switch v := raw.(type) {
+	case int:
+		count = v
+	case int8:
+		count = int(v)
+	case int16:
+		count = int(v)
+	case int32:
+		count = int(v)
+	case int64:
+		count = int(v)
+	case uint:
+		count = int(v)
+	case uint8:
+		count = int(v)
+	case uint16:
+		count = int(v)
+	case uint32:
+		count = int(v)
+	case uint64:
+		count = int(v)
+	case float64:
+		if v != math.Trunc(v) {
+			return 0, fmt.Errorf("invalid smart-candidate-count %v, must be an integer between 1 and 10", raw)
+		}
+		count = int(v)
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return 0, fmt.Errorf("invalid smart-candidate-count %q, must be an integer between 1 and 10", v)
+		}
+		count = n
+	default:
+		return 0, fmt.Errorf("invalid smart-candidate-count %v, must be an integer between 1 and 10", raw)
+	}
+	return smart.ValidateSmartCandidateCount(count)
 }
 
 func getProxies(mapping map[string]C.Proxy, list []string) ([]C.Proxy, error) {
