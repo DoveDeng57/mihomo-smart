@@ -61,34 +61,48 @@ func InitCache() {
 	globalCacheParams.MaxTargets = MinTargetsLimit
 
 	targetCache = lru.New[string, string](
-		lru.WithSize[string, string](globalCacheParams.MaxTargets / 4),
+		lru.WithSize[string, string](globalCacheParams.MaxTargets/4),
 		lru.WithAge[string, string](300),
 	)
 
 	unwrapCache = lru.New[string, UnwrapMap](
-		lru.WithSize[string, UnwrapMap](globalCacheParams.MaxTargets / 4),
+		lru.WithSize[string, UnwrapMap](globalCacheParams.MaxTargets/4),
 		lru.WithAge[string, UnwrapMap](1800),
 	)
 
 	recordCache = lru.New[string, *AtomicStatsRecord](
-		lru.WithSize[string, *AtomicStatsRecord](globalCacheParams.MaxTargets / 4),
+		lru.WithSize[string, *AtomicStatsRecord](globalCacheParams.MaxTargets/4),
 		lru.WithAge[string, *AtomicStatsRecord](300),
 	)
 
 	dbResultCache = lru.New[string, map[string][]byte](
-		lru.WithSize[string, map[string][]byte](globalCacheParams.MaxTargets / 4),
+		lru.WithSize[string, map[string][]byte](globalCacheParams.MaxTargets/4),
 		lru.WithAge[string, map[string][]byte](300),
 	)
 
 	blockedNodesCache = lru.New[string, map[string]bool](
-		lru.WithSize[string, map[string]bool](globalCacheParams.MaxTargets / 4),
+		lru.WithSize[string, map[string]bool](globalCacheParams.MaxTargets/4),
 		lru.WithAge[string, map[string]bool](300),
 	)
 
 	hostStatusCache = lru.New[string, *HostStatus](
-		lru.WithSize[string, *HostStatus](globalCacheParams.MaxTargets / 4),
+		lru.WithSize[string, *HostStatus](globalCacheParams.MaxTargets/4),
 		lru.WithAge[string, *HostStatus](300),
 	)
+}
+
+func (s *Store) loadPrefetchMap(pathPrefix string) (PrefetchMap, bool) {
+	rawResult, err := s.GetSubBytesByPath(pathPrefix)
+	if err != nil {
+		return PrefetchMap{}, false
+	}
+	for _, data := range rawResult {
+		var pm PrefetchMap
+		if json.Unmarshal(data, &pm) == nil {
+			return pm, true
+		}
+	}
+	return PrefetchMap{}, false
 }
 
 // 存储预取结果
@@ -97,7 +111,9 @@ func (s *Store) StorePrefetchResult(group, config string, target string, asnNumb
 		return
 	}
 
-	var pm PrefetchMap
+	// Merge into the existing record so TCP and UDP results (and ASN refs)
+	// for the same key do not overwrite each other.
+	pm, _ := s.loadPrefetchMap(FormatDBKey(KeyTypePrefetch, config, group, target))
 	operations := make([]StoreOperation, 0, 2)
 	nodeWeight := NodesWithWeights{Nodes: proxyNames, Weights: weights}
 
@@ -121,14 +137,14 @@ func (s *Store) StorePrefetchResult(group, config string, target string, asnNumb
 
 	if asnNumber != "" && !CdnASNs[asnNumber] {
 		targetCacheKey := FormatDBKey(KeyTypePrefetch, config, group, target)
-		var asnPm PrefetchMap
+		asnPm, _ := s.loadPrefetchMap(FormatDBKey(KeyTypePrefetch, config, group, asnNumber))
 		if isUDP {
 			asnPm.RefUDP = targetCacheKey
 		} else {
 			asnPm.RefTCP = targetCacheKey
 		}
 		asnPm.UpdatedTime = time.Now().Unix()
-		
+
 		asnData, asnErr := json.Marshal(asnPm)
 		if asnErr == nil {
 			operations = append(operations, StoreOperation{
@@ -152,19 +168,7 @@ func (s *Store) GetPrefetchResult(group, config string, target string, asnNumber
 		return nil, nil
 	}
 
-	loadPM := func(pathPrefix string) (PrefetchMap, bool) {
-		rawResult, err := s.GetSubBytesByPath(pathPrefix)
-		if err != nil {
-			return PrefetchMap{}, false
-		}
-		for _, data := range rawResult {
-			var pm PrefetchMap
-			if json.Unmarshal(data, &pm) == nil {
-				return pm, true
-			}
-		}
-		return PrefetchMap{}, false
-	}
+	loadPM := s.loadPrefetchMap
 
 	pick := func(pm PrefetchMap) ([]string, []float64) {
 		var res NodesWithWeights
@@ -317,7 +321,13 @@ func (s *Store) DeleteUnwrapResult(group, config string, target string, asnNumbe
 
 func (s *Store) UpdateBlockedNodesCache(group, config string, updates map[string]*NodeState) {
 	cacheKey := FormatDBKey(config, group)
-	blocked := s.GetBlockedNodes(group, config)
+	current := s.GetBlockedNodes(group, config)
+	blocked := make(map[string]bool, len(current)+len(updates))
+	for node, isBlocked := range current {
+		if isBlocked {
+			blocked[node] = true
+		}
+	}
 	now := time.Now().Unix()
 
 	for node, state := range updates {
@@ -345,7 +355,7 @@ func (s *Store) AdjustCacheParameters() {
 	needAdjust := isFirstRun
 
 	if !isFirstRun {
-		memoryChanged := math.Abs(memoryUsage - globalCacheParams.LastMemoryUsage) > 0.05
+		memoryChanged := math.Abs(memoryUsage-globalCacheParams.LastMemoryUsage) > 0.05
 		needAdjust = memoryChanged
 	}
 
@@ -369,12 +379,17 @@ func (s *Store) AdjustCacheParameters() {
 		globalCacheParams.BatchSaveThreshold)
 
 	cacheSize := globalCacheParams.MaxTargets / 4
-	targetCache = lru.ResetLRU(targetCache, cacheSize, lru.WithAge[string, string](300))
-	unwrapCache = lru.ResetLRU(unwrapCache, cacheSize, lru.WithAge[string, UnwrapMap](1800))
-	recordCache = lru.ResetLRU(recordCache, cacheSize, lru.WithAge[string, *AtomicStatsRecord](300))
-	dbResultCache = lru.ResetLRU(dbResultCache, cacheSize, lru.WithAge[string, map[string][]byte](300))
-	blockedNodesCache = lru.ResetLRU(blockedNodesCache, cacheSize, lru.WithAge[string, map[string]bool](300))
-	hostStatusCache = lru.ResetLRU(hostStatusCache, cacheSize, lru.WithAge[string, *HostStatus](300))
+	if cacheSize < 1 {
+		cacheSize = 1
+	}
+	// Resize in place instead of replacing the package-level pointers, which is
+	// not synchronized with concurrent readers and writers of the caches.
+	targetCache.Resize(cacheSize)
+	unwrapCache.Resize(cacheSize)
+	recordCache.Resize(cacheSize)
+	dbResultCache.Resize(cacheSize)
+	blockedNodesCache.Resize(cacheSize)
+	hostStatusCache.Resize(cacheSize)
 	go s.FlushQueue(true)
 }
 

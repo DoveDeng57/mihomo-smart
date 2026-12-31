@@ -14,12 +14,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/vernesong/leaves"
 	"github.com/metacubex/mihomo/common/singleflight"
 	mihomoHttp "github.com/metacubex/mihomo/component/http"
 	"github.com/metacubex/mihomo/component/smart"
 	C "github.com/metacubex/mihomo/constant"
 	"github.com/metacubex/mihomo/log"
+	"github.com/vernesong/leaves"
 )
 
 const (
@@ -27,10 +27,10 @@ const (
 )
 
 var (
-	smartModel   *WeightModel
-	reloadModel  = singleflight.Group[bool]{StoreResult: false}
-	modelOnce    sync.Once
-	lgbmUrl      string
+	smartModel  *WeightModel
+	reloadModel = singleflight.Group[bool]{StoreResult: false}
+	modelOnce   sync.Once
+	lgbmUrl     string
 
 	domainRegex = regexp.MustCompile(`([a-zA-Z0-9-]+)(\.[a-zA-Z0-9-]+)+$`)
 
@@ -430,51 +430,51 @@ type WeightModel struct {
 }
 
 func GetModel() *WeightModel {
-    modelOnce.Do(func() {
-        m := &WeightModel{}
-        modelPath := C.Path.SmartModel()
+	modelOnce.Do(func() {
+		m := &WeightModel{}
+		modelPath := C.Path.SmartModel()
 
-        if _, err := os.Stat(modelPath); err == nil {
-            if err := m.loadModel(modelPath); err != nil {
-                log.Warnln("[Smart] Model.bin invalid, remove and download: %v", err)
-                if rmErr := os.Remove(modelPath); rmErr != nil {
-                    log.Errorln("[Smart] Failed to remove invalid Model.bin: %v", rmErr)
-                    return
-                }
+		if _, err := os.Stat(modelPath); err == nil {
+			if err := m.loadModel(modelPath); err != nil {
+				log.Warnln("[Smart] Model.bin invalid, remove and download: %v", err)
+				if rmErr := os.Remove(modelPath); rmErr != nil {
+					log.Errorln("[Smart] Failed to remove invalid Model.bin: %v", rmErr)
+					return
+				}
 
-                if downloadErr := downloadModel(modelPath); downloadErr != nil {
-                    log.Errorln("[Smart] Failed to download Model.bin: %v", downloadErr)
-                    return
-                }
+				if downloadErr := downloadModel(modelPath); downloadErr != nil {
+					log.Errorln("[Smart] Failed to download Model.bin: %v", downloadErr)
+					return
+				}
 
-                if reloadErr := m.loadModel(modelPath); reloadErr != nil {
-                    log.Errorln("[Smart] Failed to load downloaded Model.bin: %v", reloadErr)
-                    return
-                }
+				if reloadErr := m.loadModel(modelPath); reloadErr != nil {
+					log.Errorln("[Smart] Failed to load downloaded Model.bin: %v", reloadErr)
+					return
+				}
 
-                log.Infoln("[Smart] Model.bin downloaded and loaded successfully")
-            } else {
-                log.Infoln("[Smart] Model file loaded successfully")
-            }
-        } else {
-            log.Infoln("[Smart] Can't find Model.bin, start download")
-            if downloadErr := downloadModel(modelPath); downloadErr != nil {
-                log.Errorln("[Smart] Can't download Model.bin: %v", downloadErr)
-                return
-            }
+				log.Infoln("[Smart] Model.bin downloaded and loaded successfully")
+			} else {
+				log.Infoln("[Smart] Model file loaded successfully")
+			}
+		} else {
+			log.Infoln("[Smart] Can't find Model.bin, start download")
+			if downloadErr := downloadModel(modelPath); downloadErr != nil {
+				log.Errorln("[Smart] Can't download Model.bin: %v", downloadErr)
+				return
+			}
 
-            if loadErr := m.loadModel(modelPath); loadErr != nil {
-                log.Errorln("[Smart] Failed to load downloaded Model.bin: %v", loadErr)
-                return
-            }
+			if loadErr := m.loadModel(modelPath); loadErr != nil {
+				log.Errorln("[Smart] Failed to load downloaded Model.bin: %v", loadErr)
+				return
+			}
 
-            log.Infoln("[Smart] Download Model.bin finish")
-        }
+			log.Infoln("[Smart] Download Model.bin finish")
+		}
 
-        smartModel = m
-    })
+		smartModel = m
+	})
 
-    return smartModel
+	return smartModel
 }
 
 func (m *WeightModel) loadModel(path string) error {
@@ -571,7 +571,7 @@ func GetModelDownloadURL() string {
 	return "https://github.com/vernesong/mihomo/releases/download/LightGBM-Model/Model.bin"
 }
 
-func (m *WeightModel) PredictWeight(input *smart.ModelInput, priorityFactor float64) (float64, bool) {
+func (m *WeightModel) PredictWeight(input *smart.ModelInput, priorityFactor float64) (result float64, predicted bool) {
 	if m == nil {
 		return smart.CalculateWeight(input, priorityFactor)
 	}
@@ -590,6 +590,15 @@ func (m *WeightModel) PredictWeight(input *smart.ModelInput, priorityFactor floa
 		return smart.CalculateWeight(input, priorityFactor)
 	}
 
+	// Use named results so that recovering from a model panic still returns
+	// the fallback weight instead of the zero values.
+	defer func() {
+		if r := recover(); r != nil {
+			log.Errorln("[Smart] Model prediction panic: %v", r)
+			result, predicted = smart.CalculateWeight(input, priorityFactor)
+		}
+	}()
+
 	// 准备原始特征
 	features := prepareFeatures(input)
 	if len(features) == 0 {
@@ -606,16 +615,7 @@ func (m *WeightModel) PredictWeight(input *smart.ModelInput, priorityFactor floa
 		features = transforms.ApplyTransforms(features)
 	}
 
-	var prediction float64
-
-	defer func() {
-		if r := recover(); r != nil {
-			log.Errorln("[Smart] Model prediction panic: %v", r)
-			prediction, _ = smart.CalculateWeight(input, priorityFactor)
-		}
-	}()
-
-	prediction = model.PredictSingle(features, 0)
+	prediction := model.PredictSingle(features, 0)
 
 	if math.IsNaN(prediction) || prediction <= 0 {
 		return smart.CalculateWeight(input, priorityFactor)
@@ -1021,25 +1021,25 @@ func boolToFloat(b bool) float64 {
 
 func CreateModelInputFromStatsRecord(atomicRecord *smart.AtomicStatsRecord, metadata *C.Metadata, uploadTotal, downloadTotal, maxUploadRate, maxDownloadRate, connectionDuration float64, wildcardTarget string, lossRate, cumulLossRate float64) *smart.ModelInput {
 	input := &smart.ModelInput{
-		Success:                       atomicRecord.Get("success").(int64),
-		Failure:                       atomicRecord.Get("failure").(int64),
-		ConnectTime:                   atomicRecord.Get("connectTime").(int64),
-		Latency:                       atomicRecord.Get("latency").(int64),
-		UploadTotal:                   uploadTotal,
-		HistoryUploadTotal:            atomicRecord.Get("uploadTotal").(float64),
-		MaxuploadRate:                 maxUploadRate,
-		HistoryMaxUploadRate:          atomicRecord.Get("maxUploadRate").(float64),
-		DownloadTotal:                 downloadTotal,
-		HistoryDownloadTotal:          atomicRecord.Get("downloadTotal").(float64),
-		MaxdownloadRate:               maxDownloadRate,
-		HistoryMaxDownloadRate:        atomicRecord.Get("maxDownloadRate").(float64),
-		HistoryConnectionDuration:     atomicRecord.Get("duration").(float64),
-		ConnectionDuration:            connectionDuration,
-		LastUsed:                      atomicRecord.Get("lastUsed").(int64),
-		IsUDP:                         metadata.NetWork == C.UDP,
-		IsTCP:                         metadata.NetWork == C.TCP,
-		LossRate:                      lossRate,
-		CumulLossRate:                 cumulLossRate,
+		Success:                   atomicRecord.Get("success").(int64),
+		Failure:                   atomicRecord.Get("failure").(int64),
+		ConnectTime:               atomicRecord.Get("connectTime").(int64),
+		Latency:                   atomicRecord.Get("latency").(int64),
+		UploadTotal:               uploadTotal,
+		HistoryUploadTotal:        atomicRecord.Get("uploadTotal").(float64),
+		MaxuploadRate:             maxUploadRate,
+		HistoryMaxUploadRate:      atomicRecord.Get("maxUploadRate").(float64),
+		DownloadTotal:             downloadTotal,
+		HistoryDownloadTotal:      atomicRecord.Get("downloadTotal").(float64),
+		MaxdownloadRate:           maxDownloadRate,
+		HistoryMaxDownloadRate:    atomicRecord.Get("maxDownloadRate").(float64),
+		HistoryConnectionDuration: atomicRecord.Get("duration").(float64),
+		ConnectionDuration:        connectionDuration,
+		LastUsed:                  atomicRecord.Get("lastUsed").(int64),
+		IsUDP:                     metadata.NetWork == C.UDP,
+		IsTCP:                     metadata.NetWork == C.TCP,
+		LossRate:                  lossRate,
+		CumulLossRate:             cumulLossRate,
 	}
 
 	if metadata.DstIPASN == "unknown" {

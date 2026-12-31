@@ -125,21 +125,24 @@ func (s *Store) GetSubBytesByPath(prefix string) (map[string][]byte, error) {
 	if depth >= 6 {
 		seg5, _, _ = strings.Cut(rest, "/")
 	}
+	// The prefix is built with FormatDBKey, so segments are escaped.
+	config = UnescapeKeySegment(config)
+	group = UnescapeKeySegment(group)
+	seg4 = UnescapeKeySegment(seg4)
+	seg5 = UnescapeKeySegment(seg5)
 
-	strict := false
+	// Every segment boundary must match exactly to avoid sibling groups,
+	// configs or targets that share a name prefix leaking into each other.
+	strict := depth >= 4
+	// A single-key query only needs the latest queued value for that key.
+	singleKey := false
 	switch keyType {
 	case KeyTypeNode, KeyTypePrefetch, KeyTypeHostFailures:
-		if depth == 5 {
-			strict = true
-		}
+		singleKey = depth == 5
 	case KeyTypeRanking:
-		if depth == 4 {
-			strict = true
-		}
+		singleKey = depth == 4
 	case KeyTypeStats:
-		if depth == 6 {
-			strict = true
-		}
+		singleKey = depth == 6
 	}
 
 	// 从队列获取结果
@@ -191,7 +194,7 @@ func (s *Store) GetSubBytesByPath(prefix string) (map[string][]byte, error) {
 		}
 	}
 
-	if strict && len(result) > 0 {
+	if singleKey && len(result) > 0 {
 		return result, nil
 	}
 
@@ -215,14 +218,20 @@ func (s *Store) GetSubBytesByPath(prefix string) (map[string][]byte, error) {
 		if cachedGroup, ok := dbResultCache.Get(groupPrefix); ok {
 			merged := mergeIntoByPrefix(cachedGroup, result, prefix, strict)
 			if merged > 0 {
-				mergeIntoByPrefix(result, cachedGroup, prefix, strict)
-				dbResultCache.Set(groupPrefix, cachedGroup)
+				// Copy the cached map before updating it: the value stored in
+				// dbResultCache is shared with other concurrent readers.
+				updatedGroup := make(map[string][]byte, len(cachedGroup)+len(result))
+				for k, v := range cachedGroup {
+					updatedGroup[k] = v
+				}
+				mergeIntoByPrefix(result, updatedGroup, prefix, strict)
+				dbResultCache.Set(groupPrefix, updatedGroup)
 			}
 			if depth == 4 || merged > 0 {
 				return result, nil
 			}
-			if strict {
-				groupResult, err := s.DBViewPrefixScan(groupPrefix, maxResults, false)
+			if singleKey {
+				groupResult, err := s.DBViewPrefixScan(groupPrefix, maxResults, true)
 				if err == nil {
 					dbResultCache.Set(groupPrefix, groupResult)
 					merged = mergeIntoByPrefix(groupResult, result, prefix, strict)
@@ -232,7 +241,7 @@ func (s *Store) GetSubBytesByPath(prefix string) (map[string][]byte, error) {
 				}
 			}
 		} else {
-			groupResult, err := s.DBViewPrefixScan(groupPrefix, maxResults, false)
+			groupResult, err := s.DBViewPrefixScan(groupPrefix, maxResults, true)
 			if err == nil {
 				dbResultCache.Set(groupPrefix, groupResult)
 				merged := mergeIntoByPrefix(groupResult, result, prefix, strict)

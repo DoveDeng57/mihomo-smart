@@ -54,15 +54,21 @@ const (
 
 	parallelDials    = 5
 	connectThreshold = 5.0
+
+	rrStateTTL  = 30 * time.Minute
+	rrMaxStates = 4096
 )
 
 var (
-	flushQueueOnce   atomic.Bool
-	smartInitOnce    sync.Once
+	globalTasksOnce  sync.Once
 	statsWorkersOnce sync.Once
 	statsJobs        chan connectionStatsJob
-	statsJobsWG      sync.WaitGroup
 )
+
+type rrState struct {
+	nodes   map[string]float64
+	updated int64
+}
 
 type SmartOption struct {
 	PolicyPriority string  `group:"policy-priority,omitempty"`
@@ -88,7 +94,6 @@ type Smart struct {
 	expectedStatus string
 	disableUDP     bool
 
-	dataCollector  *lightgbm.DataCollector
 	weightModel    *lightgbm.WeightModel
 	policyPriority []priorityRule
 	priorityCache  xsync.Map[string, float64]
@@ -99,7 +104,12 @@ type Smart struct {
 	distribution   string
 	candidateCount int
 	rrMutex        sync.Mutex
-	rrCurrent      map[string][]float64
+	rrCurrent      map[string]*rrState
+	degradedConns  xsync.Map[string, bool]
+
+	statsMutex  sync.Mutex
+	statsClosed bool
+	statsWG     sync.WaitGroup
 }
 
 type dialResult struct {
@@ -170,7 +180,7 @@ func startStatsWorkers() {
 						job.tcpStats,
 						job.err,
 					)
-					statsJobsWG.Done()
+					job.smart.statsWG.Done()
 				}
 			}()
 		}
@@ -178,16 +188,21 @@ func startStatsWorkers() {
 }
 
 func (s *Smart) submitConnectionStats(job connectionStatsJob) {
-	if statsJobs == nil {
-		startStatsWorkers()
-	}
+	startStatsWorkers()
 
 	job.smart = s
-	statsJobsWG.Add(1)
+	s.statsMutex.Lock()
+	if s.statsClosed {
+		s.statsMutex.Unlock()
+		return
+	}
+	s.statsWG.Add(1)
+	s.statsMutex.Unlock()
+
 	select {
 	case statsJobs <- job:
 	default:
-		statsJobsWG.Done()
+		s.statsWG.Done()
 	}
 }
 
@@ -223,7 +238,7 @@ func NewSmart(option GroupCommonOption, smartOption SmartOption, emptyFallback C
 		preferASN:      smartOption.PreferASN,
 		distribution:   "sticky",
 		candidateCount: 3,
-		rrCurrent:      make(map[string][]float64),
+		rrCurrent:      make(map[string]*rrState),
 	}
 
 	if mode := strings.ToLower(strings.TrimSpace(smartOption.Distribution)); mode != "" {
@@ -626,7 +641,7 @@ func (s *Smart) Proxies() []C.Proxy {
 
 func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names []string, weights []float64, all []C.Proxy, minCount int, isUDP bool) []C.Proxy {
 	blockedNodes := s.store.GetBlockedNodes(s.Name(), s.configName)
-	wtFailNodes, _, _, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, wildcardTarget)
+	wtFailNodes, _, _, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, wildcardTarget, s.maxFailedTimes)
 
 	var proxyByName map[string]C.Proxy
 	if len(names) > 0 {
@@ -758,7 +773,11 @@ func (s *Smart) filterProxies(metadata *C.Metadata, wildcardTarget string, names
 	}
 
 	if len(selected) == 0 {
-		fallbackAll := defaultSort(all)
+		// Copy the shared proxy slice before sorting; "all" comes from the
+		// GroupBase cache and must not be mutated in place.
+		fallbackAll := make([]C.Proxy, len(all))
+		copy(fallbackAll, all)
+		fallbackAll = defaultSort(fallbackAll)
 		for _, p := range fallbackAll {
 			if p.AliveForTestUrl(s.testUrl) {
 				selected = append(selected, p)
@@ -856,33 +875,84 @@ func (s *Smart) weightedRoundRobin(metadata *C.Metadata, result []C.Proxy, names
 		key += "/" + metadata.SmartTarget
 	}
 
+	now := time.Now().Unix()
+
 	s.rrMutex.Lock()
 	defer s.rrMutex.Unlock()
 
-	current, ok := s.rrCurrent[key]
-	if !ok || len(current) != len(result) {
-		current = make([]float64, len(result))
+	state, ok := s.rrCurrent[key]
+	if !ok {
+		state = &rrState{nodes: make(map[string]float64, len(result))}
+		s.rrCurrent[key] = state
 	}
+	state.updated = now
+	s.evictRRStatesLocked(key, now)
 
 	total := 0.0
+	selected := 0
+	bestScore := math.Inf(-1)
 	for i, proxy := range result {
-		w := weightByName[proxy.Name()]
+		name := proxy.Name()
+		w := weightByName[name]
 		if w < smart.AllowedWeight {
 			w = smart.AllowedWeight
 		}
-		current[i] += w
+		state.nodes[name] += w
 		total += w
-	}
-
-	selected := 0
-	for i := 1; i < len(result); i++ {
-		if current[i] > current[selected] {
+		if state.nodes[name] > bestScore {
+			bestScore = state.nodes[name]
 			selected = i
 		}
 	}
-	current[selected] -= total
-	s.rrCurrent[key] = current
+	state.nodes[result[selected].Name()] -= total
+
+	if len(state.nodes) > len(result)*2+16 {
+		currentNames := make(map[string]struct{}, len(result))
+		for _, proxy := range result {
+			currentNames[proxy.Name()] = struct{}{}
+		}
+		for name := range state.nodes {
+			if _, ok := currentNames[name]; !ok {
+				delete(state.nodes, name)
+			}
+		}
+	}
 	return result[selected]
+}
+
+func (s *Smart) evictRRStatesLocked(keepKey string, now int64) {
+	if len(s.rrCurrent) <= rrMaxStates {
+		return
+	}
+	ttl := int64(rrStateTTL / time.Second)
+	for k, st := range s.rrCurrent {
+		if k != keepKey && now-st.updated > ttl {
+			delete(s.rrCurrent, k)
+		}
+	}
+	if len(s.rrCurrent) <= rrMaxStates {
+		return
+	}
+
+	type stateAge struct {
+		key     string
+		updated int64
+	}
+	entries := make([]stateAge, 0, len(s.rrCurrent))
+	for k, st := range s.rrCurrent {
+		if k != keepKey {
+			entries = append(entries, stateAge{key: k, updated: st.updated})
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].updated < entries[j].updated })
+
+	target := rrMaxStates * 3 / 4
+	for _, e := range entries {
+		if len(s.rrCurrent) <= target {
+			break
+		}
+		delete(s.rrCurrent, e.key)
+	}
 }
 
 // 节点选择
@@ -958,20 +1028,24 @@ func (s *Smart) InitSmart() {
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	startStatsWorkers()
 
-	smartInitOnce.Do(func() {
-		s.startTimedTask(5*time.Minute, checkInterval, "Global orphaned groups Clean up", s.cleanupOrphanedGroups, true)
-		s.startTimedTask(5*time.Second, cacheParamAdjustInterval, "Global cache parameters adjustment", s.store.AdjustCacheParameters, false)
-		s.startTimedTask(5*time.Minute, flushQueueInterval, "Global queues flush", func() {
+	// Global tasks run for the lifetime of the process so that reloading the
+	// configuration (which closes and recreates Smart groups) does not stop
+	// cache maintenance and queue flushing.
+	globalTasksOnce.Do(func() {
+		go s.runGlobalTimedTask(5*time.Second, cacheParamAdjustInterval, s.store.AdjustCacheParameters)
+		go s.runGlobalTimedTask(5*time.Minute, flushQueueInterval, func() {
 			s.store.FlushQueue(true)
-		}, false)
-		// try load ASN database
-		if s.preferASN {
-			if err := geodata.InitASN(); err != nil {
-				log.Warnln("[Smart] Failed to load ASN database: %v", err)
-			}
-		}
+		})
 	})
 
+	// try load ASN database
+	if s.preferASN {
+		if err := geodata.InitASN(); err != nil {
+			log.Warnln("[Smart] Failed to load ASN database: %v", err)
+		}
+	}
+
+	s.startTimedTask(5*time.Minute, checkInterval, "Global orphaned groups Clean up", s.cleanupOrphanedGroups, true)
 	s.startTimedTask(10*time.Minute, cleanupInterval, "Group orphaned nodes clean up", s.cleanupOrphanedNodeCache, true)
 	s.startTimedTask(5*time.Minute, prefetchInterval, "Group targets prefetch", s.runPrefetch, false)
 	s.startTimedTask(5*time.Minute, checkInterval, "Group nodes stable check", s.checkNodesStable, false)
@@ -981,12 +1055,34 @@ func (s *Smart) InitSmart() {
 	s.startTimedTask(10*time.Minute, cleanupInterval, "Group old records clean up", func() {
 		s.store.CleanupOldRecords(s.Name(), s.configName)
 	}, false)
-	if s.collectData {
-		s.dataCollector = lightgbm.GetCollector()
-	}
 
 	if s.useLightGBM {
 		s.weightModel = lightgbm.GetModel()
+	}
+}
+
+// runGlobalTimedTask runs a process-lifetime periodic task. It is not bound to
+// any Smart instance context so it survives configuration reloads.
+func (s *Smart) runGlobalTimedTask(initialDelay, interval time.Duration, task func()) {
+	waitTicker := time.NewTicker(100 * time.Millisecond)
+	for tunnel.Status() != tunnel.Running {
+		<-waitTicker.C
+	}
+	waitTicker.Stop()
+
+	intervalJitter := time.Duration(rand.Float64() * 30.0 * float64(time.Second))
+	time.Sleep(initialDelay + intervalJitter)
+
+	if tunnel.Status() == tunnel.Running {
+		task()
+	}
+
+	ticker := time.NewTicker(interval + intervalJitter)
+	defer ticker.Stop()
+	for range ticker.C {
+		if tunnel.Status() == tunnel.Running {
+			task()
+		}
 	}
 }
 
@@ -1489,20 +1585,16 @@ func formatTrafficUnit(val float64, isSpeed bool) string {
 }
 
 func formatTimeUnit(val float64) string {
-	units := []string{"ms", "s", "min", "h"}
-	base := 1000.0
-	i := 0
-	for val >= base && i < len(units)-1 {
-		if i == 0 {
-			val /= base
-		} else if i == 1 {
-			val /= 60
-		} else if i == 2 {
-			val /= 60
-		}
-		i++
+	switch {
+	case val < 1000:
+		return fmt.Sprintf("%.2f ms", val)
+	case val < 60000:
+		return fmt.Sprintf("%.2f s", val/1000)
+	case val < 3600000:
+		return fmt.Sprintf("%.2f min", val/60000)
+	default:
+		return fmt.Sprintf("%.2f h", val/3600000)
 	}
-	return fmt.Sprintf("%.2f %s", val, units[i])
 }
 
 // 日志记录
@@ -1578,7 +1670,11 @@ func (s *Smart) collectConnectionData(input *smart.ModelInput, metadata *C.Metad
 		weightSource = "LightGBM"
 	}
 
-	s.dataCollector.AddSample(input, metadata, baseWeight, weightSource)
+	collector := lightgbm.GetCollector()
+	if collector == nil {
+		return
+	}
+	collector.AddSample(input, metadata, baseWeight, weightSource)
 }
 
 func updateEMAInt(oldValue int64, newValue int64) int64 {
@@ -1723,7 +1819,7 @@ func (s *Smart) recordConnectionStats(metadata *C.Metadata, proxy C.Proxy,
 	// 不再进行强制权重调整，仅在异常时对特定域名屏蔽节点，防止优秀节点被整个 target 完全屏蔽
 	adjWeight, isDegraded, checked, blockCode := s.checkNodeQuality(
 		err, metadata, proxy, wildcardTarget,
-		addressDisplay, proxyName, calculatedWeight, oldWeight,
+		addressDisplay, proxyName, input.Success+input.Failure, calculatedWeight, oldWeight,
 		connectionDuration, uploadTotalMB, downloadTotalMB,
 		networkStr, asnInfo, isUDP)
 
@@ -1838,7 +1934,7 @@ func (s *Smart) registerPacketClosureMetricsCallback(pc C.PacketConn, proxy C.Pr
 
 func (s *Smart) checkNodeQuality(
 	err error, metadata *C.Metadata, proxy C.Proxy, wildcardTarget string,
-	addressDisplay, proxyName string,
+	addressDisplay, proxyName string, sampleCount int64,
 	newWeight, oldWeight float64,
 	connectionDuration int64, uploadTotal, downloadTotal float64,
 	networkType string, asnInfo string, isUDP bool) (float64, bool, bool, int64) {
@@ -1850,27 +1946,41 @@ func (s *Smart) checkNodeQuality(
 	now := time.Now().Unix()
 
 	// 用户手动/智能屏蔽
-	if metadata.SmartBlock == "blocked" || metadata.SmartBlock == "degraded" {
-		if metadata.SmartBlock == "degraded" {
-			return oldWeight, false, false, 0
+	smartBlock := metadata.GetSmartBlock()
+	degraded := smartBlock == "degraded"
+	if metadata.UUID != "" {
+		if _, ok := s.degradedConns.Load(metadata.UUID); ok {
+			s.degradedConns.Delete(metadata.UUID)
+			degraded = true
 		}
+	}
+	if degraded {
+		return oldWeight, false, false, 0
+	}
+	if smartBlock == "blocked" {
 		log.Debugln("[Smart] Connection Group: [%s] - Node: [%s] - Network: [%s] - Address: [%s] detected manual block...",
 			s.Name(), proxyName, networkType, addressDisplay)
 		return newWeight, true, true, 1
 	}
 
-	_, wtLastCheck, wtLastFailure, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, wildcardTarget)
+	_, wtLastCheck, wtLastFailure, wtBlocked := s.store.GetHostStatus(s.Name(), s.configName, wildcardTarget, s.maxFailedTimes)
 
 	if wtBlocked {
 		return newWeight, false, false, 0
 	}
 
-	if newWeight < smart.AllowedWeight {
-		return newWeight, true, true, 5
-	}
-
 	if err != nil {
 		return newWeight, false, true, 3
+	}
+
+	// Not enough samples yet: the calculated weight is 0 by design, so do not
+	// treat it as a degraded node and do not block the node for this host.
+	if sampleCount < smart.DefaultMinSampleCount {
+		return newWeight, false, false, 0
+	}
+
+	if newWeight < smart.AllowedWeight {
+		return newWeight, true, true, 5
 	}
 
 	// 零流量连接
@@ -1911,7 +2021,9 @@ func (s *Smart) findSameConnection(metadata *C.Metadata, proxyName, target, asnI
 		if tracker := statistic.DefaultManager.Get(id); tracker != nil {
 			if id != metadata.UUID && lo.Contains(tracker.Chains(), s.Name()) {
 				if lo.Contains(tracker.Chains(), proxyName) {
-					tracker.Info().Metadata.SmartBlock = "degraded"
+					// Avoid mutating the tracker metadata concurrently; mark the
+					// connection as degraded in a thread-safe map instead.
+					s.degradedConns.Store(id, true)
 				}
 				_ = tracker.Close()
 			}
@@ -2102,16 +2214,18 @@ func (s *Smart) Close() error {
 		s.cancel()
 	}
 
-	s.wg.Wait()
-	statsJobsWG.Wait()
+	s.statsMutex.Lock()
+	s.statsClosed = true
+	s.statsMutex.Unlock()
 
-	if !flushQueueOnce.Swap(true) {
+	s.wg.Wait()
+	s.statsWG.Wait()
+
+	if s.store != nil {
 		s.store.FlushQueue(true)
 	}
 
-	lightgbm.CloseAllCollectors()
-
-	smartInitOnce = sync.Once{}
+	s.degradedConns.Clear()
 
 	return nil
 }

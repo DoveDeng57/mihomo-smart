@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	OpSaveNodeState         = iota
+	OpSaveNodeState = iota
 	OpSaveStats
 	OpSavePrefetch
 	OpSaveRanking
@@ -26,39 +26,39 @@ const (
 )
 
 const (
-	KeyTypePrefetch         = "prefetch"
-	KeyTypeNode             = "node"
-	KeyTypeStats            = "stats"
-	KeyTypeRanking          = "ranking"
-	KeyTypeHostFailures     = "failures"
+	KeyTypePrefetch     = "prefetch"
+	KeyTypeNode         = "node"
+	KeyTypeStats        = "stats"
+	KeyTypeRanking      = "ranking"
+	KeyTypeHostFailures = "failures"
 
-	WeightTypeTCP           = "tcp"
-	WeightTypeUDP           = "udp"
-	WeightTypeTCPASN        = "tcp_asn"
-	WeightTypeUDPASN        = "udp_asn"
+	WeightTypeTCP    = "tcp"
+	WeightTypeUDP    = "udp"
+	WeightTypeTCPASN = "tcp_asn"
+	WeightTypeUDPASN = "udp_asn"
 )
 
 const (
-	DefaultMinSampleCount   = 2
+	DefaultMinSampleCount = 2
 
-	MaxTargetsLimit         = 5000
-	MinTargetsLimit         = 500
-	MaxBatchThreshLimit     = 300
-	MinBatchThreshLimit     = 50
+	MaxTargetsLimit     = 5000
+	MinTargetsLimit     = 500
+	MaxBatchThreshLimit = 300
+	MinBatchThreshLimit = 50
 
-	RecordExpiredTime       = 7 * 24 * time.Hour
+	RecordExpiredTime = 7 * 24 * time.Hour
 
-	HostFailureNodeTTL      = 24 * time.Hour
+	HostFailureNodeTTL = 24 * time.Hour
 
-	AllowedWeight           = 0.4
+	AllowedWeight = 0.4
 
-	RankMostUsed            = "MostUsed"
-	RankOccasional          = "OccasionalUsed"
-	RankRarelyUsed          = "RarelyUsed"
+	RankMostUsed   = "MostUsed"
+	RankOccasional = "OccasionalUsed"
+	RankRarelyUsed = "RarelyUsed"
 )
 
 var (
-	db *bbolt.DB
+	db               *bbolt.DB
 	bucketSmartStats = []byte("smart_stats")
 
 	globalOperationQueue atomic.TypedValue[[]StoreOperation]
@@ -108,7 +108,7 @@ var CdnASNs = map[string]bool{
 }
 
 type (
-	Store struct {}
+	Store struct{}
 
 	StoreOperation struct {
 		Type   int
@@ -127,18 +127,43 @@ func NewStore(newdb *bbolt.DB) *Store {
 	return &Store{}
 }
 
+// EscapeKeySegment escapes a key segment so it cannot contain the '/' path
+// separator or '%' escape character. Segments without them are returned as-is
+// to stay compatible with existing database keys.
+func EscapeKeySegment(part string) string {
+	if !strings.ContainsAny(part, "/%") {
+		return part
+	}
+	part = strings.ReplaceAll(part, "%", "%25")
+	part = strings.ReplaceAll(part, "/", "%2F")
+	return part
+}
+
+// UnescapeKeySegment reverses EscapeKeySegment.
+func UnescapeKeySegment(part string) string {
+	if !strings.Contains(part, "%") {
+		return part
+	}
+	part = strings.ReplaceAll(part, "%2F", "/")
+	part = strings.ReplaceAll(part, "%25", "%")
+	return part
+}
+
 // 格式化数据库键
 func FormatDBKey(parts ...string) string {
 	size := 5
-	for _, part := range parts {
-		if part != "" {
-			size += 1 + len(part)
+	escaped := make([]string, len(parts))
+	for i, part := range parts {
+		if part == "" {
+			continue
 		}
+		escaped[i] = EscapeKeySegment(part)
+		size += 1 + len(escaped[i])
 	}
 	var b strings.Builder
 	b.Grow(size)
 	b.WriteString("smart")
-	for _, part := range parts {
+	for _, part := range escaped {
 		if part != "" {
 			b.WriteByte('/')
 			b.WriteString(part)
@@ -262,39 +287,25 @@ func GetEffectiveTarget(host string, dstIP string) string {
 		return normalizedSub + "." + reg
 	}
 
+	normalize := func(result string) string {
+		// A bare registered domain is grouped with its wildcard subdomains.
+		// This normalization must not depend on cache state or lookup order.
+		if result == h && len(strings.Split(h, ".")) == 2 {
+			return "*." + h
+		}
+		return result
+	}
+
 	if targetCache != nil {
 		if result, _ := targetCache.GetOrStore(h, func() string {
-			return compute()
+			return normalize(compute())
 		}); result != "" {
-			if strings.HasPrefix(result, "*.") {
-				targetCache.Set(result, result)
-				targetCache.Set(h, result)
-				return result
-			}
-
-			if result == h {
-				parts := strings.Split(h, ".")
-				if len(parts) == 2 {
-					wildcard := "*." + h
-					targetCache.Set(h, wildcard)
-					targetCache.Set(wildcard, wildcard)
-					return wildcard
-				}
-				if len(parts) > 2 {
-					wildcard := "*." + parts[len(parts)-2] + "." + parts[len(parts)-1]
-					if cachedVal, ok := targetCache.Get(wildcard); ok && cachedVal != "" {
-						targetCache.Set(h, cachedVal)
-						return cachedVal
-					}
-				}
-			}
-
 			targetCache.Set(h, result)
 			return result
 		}
 	}
 
-	return compute()
+	return normalize(compute())
 }
 
 // 时间衰减
@@ -407,7 +418,7 @@ func GetSystemMemoryUsage() float64 {
 	return 0.5
 }
 
-func InitQueue()  {
+func InitQueue() {
 	threshold := GetBatchSaveThreshold()
 	emptyQueue := make([]StoreOperation, 0, threshold)
 	replaceGlobalQueue(emptyQueue)
@@ -565,7 +576,7 @@ func (s *Store) FlushByLevel(level string, config string, group string) error {
 	s.clearCache(level, config, group)
 
 	if level == "all" {
-		s.DBBatchDeletePrefix([]string{"smart"}, false)
+		s.DBBatchDeletePrefix([]string{"smart"}, true)
 	} else if level == "config" {
 		s.DBBatchDeletePrefix([]string{
 			FormatDBKey(KeyTypeStats, config),
@@ -573,7 +584,7 @@ func (s *Store) FlushByLevel(level string, config string, group string) error {
 			FormatDBKey(KeyTypeRanking, config),
 			FormatDBKey(KeyTypePrefetch, config),
 			FormatDBKey(KeyTypeHostFailures, config),
-		}, false)
+		}, true)
 	} else if level == "group" {
 		s.DBBatchDeletePrefix([]string{
 			FormatDBKey(KeyTypeStats, config, group),
@@ -581,7 +592,7 @@ func (s *Store) FlushByLevel(level string, config string, group string) error {
 			FormatDBKey(KeyTypeRanking, config, group),
 			FormatDBKey(KeyTypePrefetch, config, group),
 			FormatDBKey(KeyTypeHostFailures, config, group),
-		}, false)
+		}, true)
 	}
 
 	return nil

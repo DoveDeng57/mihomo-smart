@@ -187,6 +187,22 @@ func (c *LruCache[K, V]) setWithExpire(key K, value V, expires time.Time) {
 	c.maybeDeleteOldest()
 }
 
+// Resize changes the maximum entry count of the cache in place, evicting the
+// least recently used entries when the new limit is exceeded. It is safe to
+// call concurrently with other cache operations.
+func (c *LruCache[K, V]) Resize(newSize int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.maxSize = newSize
+	if newSize <= 0 {
+		return
+	}
+	for c.lru.Len() > newSize {
+		c.deleteElement(c.lru.Front())
+	}
+}
+
 // CloneTo clone and overwrite elements to another LruCache
 func (c *LruCache[K, V]) CloneTo(n *LruCache[K, V]) {
 	c.mu.Lock()

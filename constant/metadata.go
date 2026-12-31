@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"sync/atomic"
 )
 
@@ -220,6 +221,38 @@ type Metadata struct {
 	RawDstAddr net.Addr `json:"-"`
 	// Only domain rule
 	SniffHost string `json:"sniffHost"`
+}
+
+var smartBlockMutex sync.RWMutex
+
+// GetSmartBlock returns SmartBlock in a concurrency-safe way.
+func (m *Metadata) GetSmartBlock() string {
+	if m == nil {
+		return ""
+	}
+	smartBlockMutex.RLock()
+	defer smartBlockMutex.RUnlock()
+	return m.SmartBlock
+}
+
+// SetSmartBlock updates SmartBlock in a concurrency-safe way. SmartBlock may be
+// modified from API handlers while connection snapshots are being serialized.
+func (m *Metadata) SetSmartBlock(value string) {
+	if m == nil {
+		return
+	}
+	smartBlockMutex.Lock()
+	m.SmartBlock = value
+	smartBlockMutex.Unlock()
+}
+
+// MarshalJSON serializes Metadata while holding the SmartBlock lock so a
+// concurrent SetSmartBlock call cannot race with connection snapshots.
+func (m *Metadata) MarshalJSON() ([]byte, error) {
+	type metadataAlias Metadata
+	smartBlockMutex.RLock()
+	defer smartBlockMutex.RUnlock()
+	return json.Marshal((*metadataAlias)(m))
 }
 
 func (m *Metadata) RemoteAddress() string {

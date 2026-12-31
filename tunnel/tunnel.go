@@ -482,7 +482,7 @@ func handleUDPConn(packet C.PacketAdapter) {
 			// recover info to dialMetadata for smart
 			dialMetadata.Host = metadata.Host
 			dialMetadata.SmartTarget = metadata.SmartTarget
-			dialMetadata.SmartBlock = metadata.SmartBlock
+			dialMetadata.SetSmartBlock(metadata.GetSmartBlock())
 			dialMetadata.SmartDistribution = metadata.SmartDistribution
 			dialMetadata.SmartCandidateCount = metadata.SmartCandidateCount
 
@@ -684,11 +684,6 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 					continue
 				}
 
-				if smartRule, ok := rule.(C.SmartDistributionRule); ok {
-					metadata.SmartDistribution = smartRule.GetSmartDistribution()
-					metadata.SmartCandidateCount = smartRule.GetSmartCandidateCount()
-				}
-
 				// set target for Smart gorup nodes selected
 				if smartRuleType(rule.RuleType()) {
 					if rule.RuleType().String() != "GEOIP" || !countryCodeRegex.MatchString(rule.Payload()) {
@@ -717,8 +712,14 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
 
 				if !smart {
 					metadata.SmartTarget = ""
+					metadata.SmartDistribution = ""
+					metadata.SmartCandidateCount = 0
 				} else {
-					metadata.SmartBlock = "normal"
+					metadata.SetSmartBlock("normal")
+					if smartRule, ok := rule.(C.SmartDistributionRule); ok {
+						metadata.SmartDistribution = smartRule.GetSmartDistribution()
+						metadata.SmartCandidateCount = smartRule.GetSmartCandidateCount()
+					}
 				}
 
 				if metadata.NetWork == C.UDP && !adapter.SupportUDP() {

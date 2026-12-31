@@ -48,6 +48,18 @@ func trimArr(arr []string) (r []string) {
 	return
 }
 
+func isSmartRuleParam(s string) bool {
+	key, _, found := strings.Cut(s, "=")
+	if !found {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "smart-distribution", "smart-candidate-count":
+		return true
+	}
+	return false
+}
+
 // ParseRulePayload parse rule format like:
 // `tp,payload,target(,params...)` or `tp,payload(,params...)`
 // needTarget control the format contains `target` in string
@@ -57,16 +69,27 @@ func ParseRulePayload(ruleRaw string, needTarget bool) (tp, payload, target stri
 	if len(item) > 1 {
 		switch tp {
 		case "MATCH":
-			// MATCH doesn't contain payload and params
+			// MATCH doesn't contain payload; optional params follow the target
 			target = item[1]
-		case "NOT", "OR", "AND", "SUB-RULE", "DOMAIN-REGEX", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX":
-			// some type of rules that has comma in payload and don't need params
-			if needTarget {
-				l := len(item)
-				target = item[l-1] // don't have params so target must at the end of slices
-				item = item[:l-1]  // remove the target from slices
+			if len(item) > 2 {
+				params = item[2:]
 			}
-			payload = strings.Join(item[1:], ",")
+		case "NOT", "OR", "AND", "SUB-RULE", "DOMAIN-REGEX", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX":
+			// some type of rules that has comma in payload; only trailing smart
+			// params can be separated from the target
+			if needTarget {
+				end := len(item)
+				for end > 2 && isSmartRuleParam(item[end-1]) {
+					end--
+				}
+				target = item[end-1]
+				if end < len(item) {
+					params = item[end:]
+				}
+				payload = strings.Join(item[1:end-1], ",")
+			} else {
+				payload = strings.Join(item[1:], ",")
+			}
 		default:
 			payload = item[1]
 			if len(item) > 2 {
