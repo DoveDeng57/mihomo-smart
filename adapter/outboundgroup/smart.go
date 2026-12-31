@@ -1427,6 +1427,10 @@ func (s *Smart) checkNodesStable() {
 }
 
 // 检查节点屏蔽状态
+func shouldUnblockNode(state smart.NodeState, now int64) bool {
+	return state.BlockedUntil > 0 && state.BlockedUntil <= now
+}
+
 func (s *Smart) checkBlockedNodes() {
 	stateData, err := s.store.GetNodeStates(s.Name(), s.configName)
 	if err != nil {
@@ -1442,7 +1446,7 @@ func (s *Smart) checkBlockedNodes() {
 			continue
 		}
 
-		if state.BlockedUntil > 0 && state.BlockedUntil > time.Now().Unix() {
+		if shouldUnblockNode(state, time.Now().Unix()) {
 			state.BlockedUntil = 0
 			nodesToUpdate[nodeName] = &state
 			log.Debugln("[Smart] Node [%s] block period expired, unblocking", nodeName)
